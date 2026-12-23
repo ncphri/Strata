@@ -719,7 +719,7 @@ bool ns_selftest_inject_parity(NsSelftestInjectResult& out) {
     // ---- 4. host oracle: kv via the sequential gemm reference, then one inject per
     // (t, s) per config ----
     for (int t = 0; t < T; ++t) {
-        ns_ref_gemm_row(w_h.data(), D, rows0.data() + (size_t)t * (size_t)D, D, KV,
+        ns_inject::ns_ref_gemm_row(w_h.data(), D, rows0.data() + (size_t)t * (size_t)D, D, KV,
                         kv_ref.data() + (size_t)t * (size_t)KV);
     }
 
@@ -747,7 +747,7 @@ bool ns_selftest_inject_parity(NsSelftestInjectResult& out) {
                                   (size_t)R * (size_t)H;
                 const float* w = gate_h.data() + (size_t)s * (size_t)H;
                 float* o = ref_out.data() + (size_t)(t * R + s) * (size_t)H;
-                ns_inject_ref_one(x, kk, vv, w, H, cf.tau[t], cf.alpha[t], cf.keep[t],
+                ns_inject::ns_inject_ref_one(x, kk, vv, w, H, cf.tau[t], cf.alpha[t], cf.keep[t],
                                   cf.smask[s], 0.0f, eps, o);
             }
         }
