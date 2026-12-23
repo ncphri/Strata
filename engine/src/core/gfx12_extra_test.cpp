@@ -1,0 +1,144 @@
+// src/core/gfx12_extra_test.cpp - the gfx12 extra defaults (gfx12_extra.hpp) and their off switches (no GPU needed).
+#include "strata/core/arch_defaults.hpp"
+#include "strata/core/gfx12_chunk.hpp"
+#include "strata/core/gfx12_extra.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+static int fails = 0;
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
+static void unset(const char* k) {
+#if defined(_WIN32)
+    _putenv_s(k, "");
+#else
+    unsetenv(k);
+#endif
+}
+static void put(const char* k, const char* v) {
+#if defined(_WIN32)
+    _putenv_s(k, v);
+#else
+    setenv(k, v, 1);
+#endif
+}
+static bool has(const std::vector<std::pair<std::string, std::string>>& t, const char* k, const char* v) {
+    for (const auto& kv : t) if (kv.first == k && kv.second == v) return true;
+    return false;
+}
+
+int main() {
+    using namespace strata::core;
+    unset("STRATA_GFX12_DEFAULTS");
+    unset("STRATA_DEFAULTS");
+    unset("STRATA_HEAD_MIX_MULTI");
+    // the exact extra: gfx12 only
+    CHECK(has(gfx12_exact_extra_env("gfx1201"), "STRATA_HEAD_MIX_MULTI", "1"));
+    CHECK(has(gfx12_exact_extra_env("gfx1200:xnack-"), "STRATA_HEAD_MIX_MULTI", "1"));
+    for (const char* other : {"gfx1100", "gfx1151", "gfx1030", "gfx906", "gfx1010", "", "gfx12010"}) CHECK(gfx12_exact_extra_env(other).empty());
+    CHECK(gfx12_exact_extra_env(nullptr).empty());
+    // the off switches
+    put("STRATA_GFX12_DEFAULTS", "0");
+    CHECK(gfx12_exact_extra_env("gfx1201").empty());
+    unset("STRATA_GFX12_DEFAULTS");
+    CHECK(gfx12_exact_extra_env("gfx1201", true).empty());     // STRATA_DEFAULTS=026
+    CHECK(!gfx12_exact_extra_env("gfx1201", false).empty());
+    // apply: sets it, keeps a value the user set, does nothing off gfx12 or with the switch off
+    apply_arch_defaults("gfx1201", false);
+    CHECK(std::getenv("STRATA_HEAD_MIX_MULTI") != nullptr && std::string(std::getenv("STRATA_HEAD_MIX_MULTI")) == "1");
+    unset("STRATA_HEAD_MIX_MULTI");
+    put("STRATA_HEAD_MIX_MULTI", "0");
+    apply_arch_defaults("gfx1201", false);
+    CHECK(std::string(std::getenv("STRATA_HEAD_MIX_MULTI")) == "0");
+    unset("STRATA_HEAD_MIX_MULTI");
+    apply_arch_defaults("gfx906", false);
+    CHECK(std::getenv("STRATA_HEAD_MIX_MULTI") == nullptr);
+    put("STRATA_GFX12_DEFAULTS", "0");
+    apply_arch_defaults("gfx1201", false);
+    CHECK(std::getenv("STRATA_HEAD_MIX_MULTI") == nullptr);
+    // the value-changing / native Wave32 WMMA prompt & MoE defaults (zero MMQ): gfx12 only, off switches, user overrides win
+    unset("STRATA_GFX12_DEFAULTS"); unset("STRATA_GFX12_WMMA_DEFAULTS"); unset("STRATA_DEFAULTS");
+    const auto wm12 = gfx12_value_changing_env("gfx1201", false);
+    CHECK(wm12.size() == 11);
+    for (const auto& kv : wm12) unset(kv.first.c_str());
+    CHECK(has(wm12, "STRATA_HIP_WMMA", "1"));
+    CHECK(has(wm12, "STRATA_PA_FAST", "1"));
+    CHECK(has(wm12, "STRATA_SELECT_WMMA", "1"));
+    CHECK(has(wm12, "STRATA_PF_GEMM", "1"));
+    CHECK(has(wm12, "STRATA_HC_UPMIX", "1"));
+    CHECK(has(wm12, "STRATA_PF_FUSED", "1"));
+    CHECK(has(wm12, "STRATA_PF_F16", "2"));
+    CHECK(has(wm12, "STRATA_PF_DM16", "1"));
+    CHECK(has(wm12, "STRATA_PF_P1A", "1"));
+    CHECK(has(wm12, "STRATA_PF_P1A_L2", "1"));
+    CHECK(has(wm12, "STRATA_HIP_FAST_DEC", "1"));
+    CHECK(!has(wm12, "STRATA_MMQ_KQ", "1"));
+    CHECK(!has(wm12, "STRATA_DFLASH_WMMA", "1"));
+    CHECK(gfx12_value_changing_env("gfx1201", true).empty());
+    for (const char* other : {"gfx1100", "gfx1151", "gfx1030", "gfx906", "", "gfx12010"}) CHECK(gfx12_value_changing_env(other, false).empty());
+    put("STRATA_GFX12_WMMA_DEFAULTS", "0");
+    CHECK(gfx12_value_changing_env("gfx1201", false).empty());
+    CHECK(!gfx12_exact_extra_env("gfx1201", false).empty());
+    unset("STRATA_GFX12_WMMA_DEFAULTS");
+    apply_arch_defaults("gfx1201", false);
+    CHECK(std::getenv("STRATA_SELECT_WMMA") != nullptr && std::string(std::getenv("STRATA_SELECT_WMMA")) == "1");
+    CHECK(std::getenv("STRATA_HIP_WMMA") != nullptr && std::string(std::getenv("STRATA_HIP_WMMA")) == "1");
+    CHECK(std::getenv("STRATA_PF_F16") != nullptr && std::string(std::getenv("STRATA_PF_F16")) == "2");
+    for (const auto& kv : wm12) unset(kv.first.c_str());
+    put("STRATA_SELECT_WMMA", "0");   // the off switch
+    apply_arch_defaults("gfx1201", false);
+    CHECK(std::string(std::getenv("STRATA_SELECT_WMMA")) == "0");
+    for (const auto& kv : wm12) unset(kv.first.c_str());
+    apply_arch_defaults("gfx1030", false);
+    CHECK(std::getenv("STRATA_SELECT_WMMA") == nullptr);
+    put("STRATA_GFX12_DEFAULTS", "0");
+    apply_arch_defaults("gfx1201", false);
+    CHECK(std::getenv("STRATA_SELECT_WMMA") == nullptr && std::getenv("STRATA_HIP_WMMA") == nullptr);
+    unset("STRATA_GFX12_DEFAULTS");
+    // the gfx12 prompt-chunk ceiling of a bare --prefill auto (gfx12_chunk.hpp): 32768 by default, 16384 with STRATA_GFX12_CHUNK=16, none with =0,
+    // and the RAM guard steps 32768 -> 16384 -> 8192
+    CHECK(gfx12_chunk_ceiling(nullptr) == 32768);
+    CHECK(gfx12_chunk_ceiling("1") == 32768);
+    CHECK(gfx12_chunk_ceiling("16") == 16384);
+    CHECK(gfx12_chunk_ceiling("0") == 0);
+    CHECK(gfx12_chunk_step_down(32768) == 16384);
+    CHECK(gfx12_chunk_step_down(16384) == 8192);
+    CHECK(gfx12_chunk_step_down(12288) == 8192);
+    // #6687: STRATA_PREFILL_RAM_RESERVE_MIB override and resident vs non-resident defaults
+    CHECK(prefill_ram_reserve_mib(nullptr, true) == 6144);
+    CHECK(prefill_ram_reserve_mib(nullptr, false) == 3072);
+    CHECK(prefill_ram_reserve_mib("2048", true) == 2048);
+    CHECK(prefill_ram_reserve_mib("0", false) == 0);
+    CHECK(prefill_ram_reserve_mib("-100", false) == 3072);
+    CHECK(prefill_ram_reserve_mib("bad", true) == 6144);
+    // #6687: without pinned experts the guard counts half of the extra loan (measured 0.46 GiB and 3.95 GiB against 11.3 and 9.4 GiB counted); pinned: all of it
+    CHECK(prefill_loan_ram_mib(9371, false) == 4685);
+    CHECK(prefill_loan_ram_mib(9371, true) == 9371);
+    CHECK(prefill_loan_ram_mib(0, false) == 0);
+    CHECK(prefill_loan_ram_mib(1, false) == 0);
+    // the report's host (7,830 MiB available, 0 MiB pinned, reserve 3,072): 32768 needs 4,685 + 3,072 = 7,757 and fits; with the old full count 12,443 it stepped down twice
+    CHECK(7830 >= prefill_loan_ram_mib(9371, false) + prefill_ram_reserve_mib(nullptr, false));
+    CHECK(7830 < 9371 + prefill_ram_reserve_mib(nullptr, false));
+    // the RAM the guard compares with: no free CMA pages -> the sample as before (bit for bit)
+    CHECK(prefill_pinnable_mib(18600, 18600, 0) == 18600);
+    CHECK(prefill_pinnable_mib(0, 0, 0) == 0);
+    // Kexec HandOver's scratch as CMA pages (three RTX 3090, a 121 GiB PC after its 91.6 GiB expert arena): 18,600 MiB
+    // available, 17,836 MiB of CMA pages (free or holding page cache) -> 764 can be pinned; a 32768 chunk (3,840 + the 3,072
+    // reserve) and 16384 (1,266 + 3,072) no longer fit, 8192 stays
+    CHECK(prefill_pinnable_mib(18600, 18600, 17836) == 764);
+    CHECK(prefill_pinnable_mib(18600, 18600, 17836) < prefill_loan_ram_mib(7680, false) + prefill_ram_reserve_mib(nullptr, false));
+    CHECK(prefill_pinnable_mib(18600, 18600, 17836) < prefill_loan_ram_mib(2532, false) + prefill_ram_reserve_mib(nullptr, false));
+    // a big PC with the same scratch still goes above 8192: 60 GiB available, 17,836 MiB CMA -> 43,604 pinnable
+    CHECK(prefill_pinnable_mib(61440, 61440, 17836) == 43604);
+    CHECK(prefill_pinnable_mib(61440, 61440, 17836) >= prefill_loan_ram_mib(7680, false) + prefill_ram_reserve_mib(nullptr, false));
+    // a cgroup or the operator's cap below that: the smaller term stays
+    CHECK(prefill_pinnable_mib(500, 18600, 17836) == 500);
+    CHECK(prefill_pinnable_mib(5000, 18600, 15900) == 2700);
+    // more CMA than available: nothing to pin, no underflow
+    CHECK(prefill_pinnable_mib(10000, 10000, 12000) == 0);
+    // MemAvailable unknown (0): the sample itself stands for it
+    CHECK(prefill_pinnable_mib(18600, 0, 15900) == 2700);
+    if (fails == 0) std::printf("gfx12_extra_test: OK\n");
+    return fails == 0 ? 0 : 1;
+}

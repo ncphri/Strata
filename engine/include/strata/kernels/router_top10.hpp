@@ -1,0 +1,31 @@
+// include/strata/kernels/router_top10.hpp - the MoE router, host-callable (P2.S2).
+//
+// logits (n_tokens, n_expert) -> the top-k experts per token with renormalised weights.  Semantics are
+// `ref/moe.py::router`'s: softmax over ALL experts, stable descending argsort (ties break by index), gather,
+// then renormalise with ggml's 2**-14 lower clamp.
+//
+// The BF16 GEMV that PRODUCES the logits is a separate kernel and is not here; this handles the routing only,
+// which is why `logits` is taken as an f32 buffer the caller has already filled.
+#pragma once
+
+#include <cstdint>
+
+namespace strata::kernels {
+
+// `stream` may be null, in which case the call synchronises before returning.  `ids` is (n_tokens, k) int32 and
+// `weights` is (n_tokens, k) f32, both device pointers.  k must be <= 64.
+void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
+                  void* stream);
+
+/// Tests: 0 is the portable kernel, 1 the fast kernel, and 2 the fast kernel
+/// forced onto its serial-sum path. Returns false outside 65..512 experts or k=1..32.
+bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
+                          void* stream, int variant);
+
+// STRATA_ROUTE_PRIOR=lambda: cache-conditioned top-k routing (arXiv 2412.00099).
+// Selection uses logits[e] + (res_layer[e] >= 0 ? lambda : 0); the weights stay the unbiased softmax
+// renormalised over the picked k.  `res_layer` is the layer's resident table (-1 = not resident).
+void route_prior_topk(const float* logits, const int32_t* res_layer, float lambda, int n_expert, int k,
+                      int32_t* ids, float* weights, int n_tokens, void* stream);
+
+}  // namespace strata::kernels
