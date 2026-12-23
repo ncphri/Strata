@@ -112,6 +112,7 @@ static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
     }
     CK(cudaStreamSynchronize(e.st));
     e.pos = (int)c.toks.size();
+    ncx::ns_restore_history(c.toks.data(), (int)c.toks.size());
 }
 
 static size_t ncx_lcp(const std::vector<int>& a, const std::vector<int>& b, size_t lim) {
