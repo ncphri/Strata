@@ -129,26 +129,128 @@ NS_HD inline uint16_t ns_f32_to_f16_rn(float f) {
     return (uint16_t)(sg + (e16 - 112u) * 1024u + m10);
 }
 
-// rsqrt wrapper: the device maps to the CUDA intrinsic rsqrtf (approximate, part of the
-// cuda_inject_parity max_err budget); the host maps to the IEEE-correct reciprocal sqrt, which
-// is what the selftest oracle uses.
-NS_HD inline float ns_rsqrt(float v) {
-#if defined(__CUDACC__)
-    return rsqrtf(v);
+// ---- P2-FIX (card t_58d004fa): shared bit-exact arithmetic ----
+// The R-P3 measured FAIL (real max_err=2.26974487e-04 = 22.70x the 1e-5 bar, LCG contrast
+// 9.88769531e-03 = 988.77x, masked_err == 0.0 fine on both) is explained by two deviation
+// sources, both amplified by the kv magnitude through out = x + gate * v:
+//   (a) the cublasGemmEx accumulation order vs the oracle's sequential gemm, and
+//   (b) the kernel's 12-lane + warp/block tree reductions vs the oracle's sequential loops.
+// The fix makes the device pipeline BIT-IDENTICAL to the oracle by construction:
+//   1. every multiply-then-add accumulation goes through ns_mul_rn / ns_add_rn, which force
+//      two separate IEEE round-to-nearest operations on the device (PTX mul.rn.f32 and
+//      add.rn.f32, so nvcc contraction with the default fmad=true cannot fuse them) and are
+//      the plain IEEE multiply / add on the host;
+//   2. ns_rsqrt is the IEEE 1.0f/sqrtf pair on BOTH sides (the approximate device rsqrtf is
+//      removed; sqrt.rn and div.rn are the nvcc defaults and match the host bit-for-bit);
+//   3. the sigmoid exp runs ns_exp_det, the SAME deterministic implementation on both sides
+//      (the old budget item "device expf vs host libm expf" is removed; ns_exp_det is the
+//      correctly rounded f32 exp, within ~1 ulp of the note's expf reference and of
+//      gating.py's math.exp).
+// The device gemm kernel (k_nemosand_kv_gemm) shares ns_gemm_acc_step with ns_ref_gemm_row,
+// so the device kv output is bit-identical to the oracle's kv_ref.
+
+// One forced IEEE round-to-nearest multiply (device: PTX mul.rn.f32, never contracted; host:
+// plain IEEE multiply).
+NS_HD inline float ns_mul_rn(float a, float b) {
+#if defined(__CUDA_ARCH__)
+    float r;
+    asm volatile("mul.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
 #else
-    return 1.0f / sqrtf(v);
+    return a * b;
 #endif
 }
 
-// gating.py L9-20 engram_signed_sqrt_gate (see contract 2 above for the -0.0f branch).
+// One forced IEEE round-to-nearest add (device: PTX add.rn.f32, never contracted; host:
+// plain IEEE add).
+NS_HD inline float ns_add_rn(float a, float b) {
+#if defined(__CUDA_ARCH__)
+    float r;
+    asm volatile("add.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+#else
+    return a + b;
+#endif
+}
+
+// One forced IEEE round-to-nearest f64 multiply / add (device: PTX mul.rn.f64 / add.rn.f64,
+// never contracted into fma.rn.f64; host: plain IEEE double ops).
+NS_HD inline double ns_dmul(double a, double b) {
+#if defined(__CUDA_ARCH__)
+    double r;
+    asm volatile("mul.rn.f64 %0, %1, %2;" : "=d"(r) : "d"(a), "d"(b));
+    return r;
+#else
+    return a * b;
+#endif
+}
+NS_HD inline double ns_dadd(double a, double b) {
+#if defined(__CUDA_ARCH__)
+    double r;
+    asm volatile("add.rn.f64 %0, %1, %2;" : "=d"(r) : "d"(a), "d"(b));
+    return r;
+#else
+    return a + b;
+#endif
+}
+
+// Shared deterministic exp (P2-FIX t_58d004fa).  Both the device kernel and the host oracle
+// run THIS implementation, so the sigmoid gate is bit-identical between them.  f64 internals
+// (the same IEEE operations on both sides):
+//   k = floor(x*log2e + 0.5f)          f32 ops, round-half-up
+//   r = x - k*ln2                      f64 (accurate to about 1e-16 * |k*ln2|)
+//   exp(x) = 2^k * poly(r), poly = sum r^n/n! for n of 0..12 (f64 Horner; the truncation
+//            term r^13/13! is 1.7e-12 relative, far below the final f32 rounding)
+// The result is rounded to f32 (RTNE), i.e. the correctly rounded exp.  The callers keep
+// |x| at most about 30 (the sigmoid argument is sqrt(max(|dot|, 1e-6)) and the rectified
+// smooth-step z), so k stays in [-44, 44]; the guards below make any other input
+// deterministic too (underflow to 0.0f, overflow to infinity).
+NS_HD inline float ns_exp_det(float x) {
+    const int k = (int)floorf(ns_add_rn(ns_mul_rn(x, 1.4426950408889634f), 0.5f));
+    const double kf = (double)k;
+    const double r = ns_dadd((double)x, ns_dmul(kf, -0.6931471805599453094172));
+    double p = 2.087675698720143e-09;                    // 1/12!
+    p = ns_dadd(ns_dmul(p, r), 2.505210838544172e-08);   // 1/11!
+    p = ns_dadd(ns_dmul(p, r), 2.755731922398589e-07);   // 1/10!
+    p = ns_dadd(ns_dmul(p, r), 2.7557319223985893e-06);  // 1/9!
+    p = ns_dadd(ns_dmul(p, r), 2.4801587301587302e-05);  // 1/8!
+    p = ns_dadd(ns_dmul(p, r), 1.9841269841269841e-04);  // 1/7!
+    p = ns_dadd(ns_dmul(p, r), 1.3888888888888888e-03);  // 1/6!
+    p = ns_dadd(ns_dmul(p, r), 8.333333333333333e-03);   // 1/5!
+    p = ns_dadd(ns_dmul(p, r), 4.1666666666666664e-02);  // 1/4!
+    p = ns_dadd(ns_dmul(p, r), 1.6666666666666667e-01);  // 1/3!
+    p = ns_dadd(ns_dmul(p, r), 0.5);                     // 1/2!
+    p = ns_dadd(ns_dmul(p, r), 1.0);                     // 1/1!
+    p = ns_dadd(ns_dmul(p, r), 1.0);                     // 1/0!
+    const int ek = k + 1023;
+    if (ek < 1) return 0.0f;                             // underflow (deterministic)
+    if (2047 <= ek) return INFINITY;                     // overflow (deterministic)
+    uint64_t du = (uint64_t)ek;
+    du = du << 52;
+    double s2;
+    std::memcpy(&s2, &du, 8);
+    return (float)ns_dmul(p, s2);
+}
+
+// rsqrt wrapper (P2-FIX t_58d004fa): BOTH sides compute the IEEE pair 1.0f/sqrtf(v).  The
+// device rsqrtf intrinsic (approximate, 2 ulp) is gone: sqrtf maps to sqrt.rn (prec-sqrt
+// default true) and the division to div.rn (prec-div default true), both correctly rounded
+// and matching the host sqrtf/divss bit-for-bit, which removes the old budget item (c).
+NS_HD inline float ns_rsqrt(float v) {
+    return 1.0f / sqrtf(v);
+}
+
+// gating.py L9-20 engram_signed_sqrt_gate (see contract 2 above for the -0.0f branch).  The
+// exp goes through ns_exp_det (P2-FIX t_58d004fa): the same deterministic implementation on
+// the device and in the host oracle, so the gate value is bit-identical between them.
 NS_HD inline float ns_signed_sqrt_sigmoid(float dot) {
     const float mag = sqrtf(fmaxf(fabsf(dot), NS_GATE_CLAMP_EPS));
     const float signedv = (dot < 0.0f) ? -mag : mag;
     if (0.0f <= signedv) {
-        return 1.0f / (1.0f + expf(-signedv));
+        return 1.0f / ns_add_rn(1.0f, ns_exp_det(-signedv));
     }
-    const float ez = expf(signedv);
-    return ez / (1.0f + ez);
+    const float ez = ns_exp_det(signedv);
+    return ez / ns_add_rn(1.0f, ez);
 }
 
 // gating.py L29-54 apply_sparse_gate_threshold.  Precondition (checked by the env loader):
@@ -157,7 +259,8 @@ NS_HD inline float ns_signed_sqrt_sigmoid(float dot) {
 NS_HD inline float ns_sparse_gate_threshold(float gate, float tau, float smooth_temp) {
     if (0.0f < smooth_temp) {
         const float z = (gate - tau) / smooth_temp;
-        const float sig = (0.0f <= z) ? (1.0f / (1.0f + expf(-z))) : (expf(z) / (1.0f + expf(z)));
+        const float sig = (0.0f <= z) ? (1.0f / ns_add_rn(1.0f, ns_exp_det(-z)))
+                                      : (ns_exp_det(z) / ns_add_rn(1.0f, ns_exp_det(z)));
         float ind = NS_RECT_SCALE * sig + NS_RECT_BIAS;
         if (ind <= 0.0f) return 0.0f;
         if (1.0f < ind) ind = 1.0f;
@@ -175,9 +278,11 @@ NS_HD inline float ns_sparse_gate_threshold(float gate, float tau, float smooth_
 // ---- CPU reference oracle (design doc section 3.2 row 3: cuda_inject_parity compares
 // k_nemosand_inject against this host implementation on the same dequantized f16 rows) ----
 
-// One (token, stream) inject, f32, strictly sequential j = 0..H-1 accumulation.  The kernel
-// differs only in its parallel reduction structure (the max_err < 1e-5 budget) and in the
-// device rsqrtf/expf (same budget); the exact-zero branches are identical float comparisons.
+// One (token, stream) inject, f32, strictly sequential j = 0..H-1 accumulation.  P2-FIX
+// (card t_58d004fa): every multiply-then-add accumulation goes through the shared
+// ns_mul_rn / ns_add_rn helpers, and the device kernel runs the SAME operation sequence
+// (thread-0 sequential sums in the same j order), so the kernel output is bit-identical to
+// this oracle; the exact-zero branches are identical float comparisons.
 //
 //   x      : the stream values (H f32, d_streams[t][s])
 //   k      : this stream's key block (H f32, the kv gemm output slice s*H)
@@ -189,8 +294,8 @@ NS_HD inline void ns_inject_ref_one(const float* x, const float* k, const float*
                                     float smask, float smooth, float eps, float* out) {
     float sx = 0.0f, sk = 0.0f;
     for (int j = 0; j < H; ++j) {
-        sx = sx + x[j] * x[j];
-        sk = sk + k[j] * k[j];
+        sx = ns_add_rn(sx, ns_mul_rn(x[j], x[j]));
+        sk = ns_add_rn(sk, ns_mul_rn(k[j], k[j]));
     }
     const float rx = ns_rsqrt(sx / (float)H + eps);
     const float rk = ns_rsqrt(sk / (float)H + eps);
@@ -198,7 +303,7 @@ NS_HD inline void ns_inject_ref_one(const float* x, const float* k, const float*
     for (int j = 0; j < H; ++j) {
         const float px = rx * x[j];
         const float pk = rk * k[j];
-        dotsum = dotsum + px * pk * w[j];
+        dotsum = ns_add_rn(dotsum, ns_mul_rn(ns_mul_rn(px, pk), w[j]));
     }
     const float inv_h = 1.0f / sqrtf((float)H);
     const float dot = dotsum * inv_h;
@@ -209,20 +314,28 @@ NS_HD inline void ns_inject_ref_one(const float* x, const float* k, const float*
     const float gate = ((gtld * keep) * smask) * alpha;
     if (gate == 0.0f) return;                   // masked stream: exactly zero contribution
     for (int j = 0; j < H; ++j) {
-        const float p = v[j] * gate;            // mul first, then add (contract 5)
-        out[j] = x[j] + p;
+        const float p = ns_mul_rn(v[j], gate);  // mul first, then add (contract 5)
+        out[j] = ns_add_rn(x[j], p);
     }
 }
 
 // Reference kv gemm for the oracle: one token row (f16) against the weight rows (f16),
-// strictly sequential d = 0..D-1 f32 accumulation, out[r] written per output row r.
+// strictly sequential d = 0..D-1 f32 accumulation, out[r] written per output row r.  P2-FIX
+// (card t_58d004fa): the accumulation step is ns_gemm_acc_step below, and the device kernel
+// k_nemosand_kv_gemm (ncx_nemosand.cu) shares that helper, so the device kv output is
+// bit-identical to this oracle output by construction.
+NS_HD inline float ns_gemm_acc_step(float acc, uint16_t wf, uint16_t xf) {
+    const float p = ns_mul_rn(ns_fp16_to_f32(wf), ns_fp16_to_f32(xf));  // mul first
+    return ns_add_rn(acc, p);                                           // then add
+}
+
 NS_HD inline void ns_ref_gemm_row(const uint16_t* w_f16, int w_stride, const uint16_t* row,
                                   int D, int n_out, float* out) {
     for (int r = 0; r < n_out; ++r) {
         const uint16_t* wrow = w_f16 + (size_t)r * (size_t)w_stride;
         float acc = 0.0f;
         for (int d = 0; d < D; ++d) {
-            acc = acc + ns_fp16_to_f32(wrow[d]) * ns_fp16_to_f32(row[d]);
+            acc = ns_gemm_acc_step(acc, wrow[d], row[d]);
         }
         out[r] = acc;
     }

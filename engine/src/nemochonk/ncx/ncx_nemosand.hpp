@@ -25,7 +25,7 @@
 // defined in ncx_nemosand.cpp (host-only code, zero CUDA dependency) instead of ncx_nemosand.cu;
 // this keeps the mmap code syntax-checkable on the no-CUDA box and reviewable in isolation.
 // P2-4 (card t_5d0a4649) kept the same pattern and FILLED the .cu bodies: ncx_nemosand.cu now
-// holds the device state, k_nemosand_inject, the Q8_0 dequant chunk kernel, cublasGemmEx gemm,
+// holds the device state, k_nemosand_inject, the Q8_0 dequant chunk kernel, the kv GEMM
 // ns_upload_adapter and ns_inject_layer, while ns_inject_math.cuh (shared with the selftest
 // oracle) holds the inject math that both nvcc and g++ compile; the adapter loader and the
 // runtime Q8_0 requant (ns_load_adapter / ns_quantize_f16_to_q8_0) stay host-side in
@@ -284,7 +284,9 @@ void ns_inject_layer(int lid, void* st, float* streams);
 // vram_out; defined in ncx_nemosand.cu (P2-4 body).
 bool ns_upload_adapter(const NemosandConfig& cfg, uint64_t& vram_out, std::string& err);
 
-// VRAM pre-counted before setup_experts (144.0 MiB f16 kv buffer, + 76.5 MiB when WKV_Q8).
+// VRAM pre-counted before setup_experts (144.0 MiB f16 kv buffer, + 76.5 MiB when WKV_Q8);
+// 0 at alpha=0 zero-touch - P4-4fix skips the upload there so the expert pool plan
+// stays bit-identical to the unmodified ncx.
 uint64_t ns_vram_bytes();
 
 // nemosand-selftest subcommand (design doc section 3.2): 3 parities, exit code 0 on pass.
@@ -294,9 +296,12 @@ int ns_cmd_selftest(const std::string& model_path);
 //
 // The gate compares k_nemosand_inject against the CPU oracle ns_inject_ref_one
 // (ns_inject_math.cuh) on the same dequantized f16 rows (design doc section 3.2 row 3):
-//   max_err     < 1e-5  over every element of every block the oracle wrote (the only f32
-//                       deviations are the documented cublasGemmEx / kernel-reduction /
-//                       rsqrtf / expf budget, all ~1e-7 relative), and
+//   max_err     < 1e-5  over every element of every block the oracle wrote (P2-FIX card
+//                       t_58d004fa: the pipeline is bit-identical to the oracle by
+//                       construction - deterministic kv gemm kernel, thread-0 sequential
+//                       sums, IEEE 1/sqrtf, shared deterministic exp - so the measured
+//                       residual is expected to be exactly 0.0; the criterion itself is
+//                       the note section 5 L223 bar), and
 //   masked_err  == 0.0  bit-exact on every masked block (oracle gate == 0.0f: smask 0,
 //                       keep 0, alpha 0, or the gate-below-tau exact-zero branch).
 // Inputs are generated inside the .cu (synthetic raw bin rows E4M3 x E8M0 dequantized by
@@ -304,8 +309,8 @@ int ns_cmd_selftest(const std::string& model_path);
 // bin manifest path feeds the gate 3 input); the kv weight and gate weights come from the
 // real adapter (ns_load_adapter via NEMOSAND_* env) when it loads, else a deterministic
 // LCG fallback - both sides use the SAME weights, so the parity does not depend on which.
-// The gate runs 3 configs: A (alpha .80 / tau .05), B (alpha .80 / tau .95: every stream
-// gate lands below tau, the wide-margin masked case), C (alpha 0: zero-touch).
+// The gate runs 3 configs: A (alpha .80 / tau .05), B (alpha .80 / tau .95: the
+// wide-margin masked case), C (alpha 0: zero-touch).
 //
 // Defined in ncx_nemosand.cu (CUDA box, never touches the engine ns_gpu state); the
 // STRATA_USE_HIP lane stubs it below in ncx_nemosand.cpp (ran = false, gate SKIP).
@@ -317,7 +322,7 @@ struct NsSelftestInjectResult {
     int configs = 0;
     int written_blocks = 0;       // blocks with oracle gate != 0.0f (max_err population)
     std::string w_source;         // "real adapter (kv_f16+gate_f32)" / "synthetic LCG"
-    std::string err;              // CUDA/cublas failure reason (ran = false)
+    std::string err;              // CUDA failure reason (ran = false)
 };
 bool ns_selftest_inject_parity(NsSelftestInjectResult& out);
 
@@ -543,7 +548,7 @@ void ns_gather_rows(const NemosandDonor& d, int slot, const uint64_t* row_ids24,
 
 // ==== P2-4 (card t_5d0a4649): M4-Sparse adapter + CUDA inject ====
 //
-// Scope: adapter load + upload (cublasGemmEx weight path) + k_nemosand_inject gating kernel.
+// Scope: adapter load + upload (kv weight path) + k_nemosand_inject gating kernel.
 // The inject math itself lives in ns_inject_math.cuh (shared with the selftest oracle and
 // compiled by both nvcc and g++); this section carries the host-side types and the measured
 // constants, plus the parity conditions the .216 box must satisfy.
@@ -559,12 +564,13 @@ void ns_gather_rows(const NemosandDonor& d, int slot, const uint64_t* row_ids24,
 //   - The adapter acts ONLY on the dequantized 6,144-dim row (24 columns x 256 dims), so the
 //     donor format (raw bin E4M3+E8M0 / Q8_0 / Q6_K) closes inside ns_dequant_* (note section
 //     4.2, design doc section 3.1) - the inject path below is format-independent.
-//   - cublasGemmEx layout (derived from the patch graph, ncx row-major buffers):
+//   - k_nemosand_kv_gemm layout (derived from the patch graph, ncx row-major buffers;
+//     P2-FIX card t_58d004fa replaced cublasGemmEx with this deterministic kernel):
 //         kv[t, r] = sum_d rows[t, d] * W[r, d]      (rows @ W^T, note section 4.2 L178)
-//     computed as cublasGemmEx(CUBLAS_OP_T, CUBLAS_OP_N, m = 12288, n = T, k = 6144, A = W f16
-//     stored col-major [6144, 12288] with lda 6144, B = rows f16 stored col-major [6144, T]
-//     with ldb 6144, C = f32 col-major [12288, T] with ldc 12288, CUBLAS_COMPUTE_32F).
-//     C[t * 12288 + r] then holds: keys = slices s*3072 for s of 0..2, val = slice 9216.
+//     C = f32 col-major [12288, T] with ldc 12288 (identical layout to the old cublas
+//     call).  C[t * 12288 + r] then holds: keys = slices s*3072 for s of 0..2, val =
+//     slice 9216.  The accumulation shares ns_gemm_acc_step with the oracle ns_ref_gemm_row,
+//     so the device kv is bit-identical to the oracle's kv_ref.
 //   - d_streams is [T][R][H] f32 with H fastest (U2 of the design doc section 6, RESOLVED by
 //     reading nc_kernels.cu: k_embed_to_wide_streams writes idx = t*R*H + s*H + h and
 //     k_wide_read_rmsnorm_v4 walks three contiguous H-wide blocks per token).
@@ -573,7 +579,7 @@ void ns_gather_rows(const NemosandDonor& d, int slot, const uint64_t* row_ids24,
 // on-the-fly to Q8_0 ~76.5 MiB VRAM at runtime", so the .cu stores the weight as Q8_0
 // (80,216,064 B = 76.49 MiB, 12288 rows x 192 blocks x 34 B) and dequantizes ONE CHUNK of
 // NS_WKV_CHUNK_ROWS = 256 rows (256 x 6144 x 2 = 3,145,728 B workspace) before each
-// cublasGemmEx chunk call (48 calls per inject; the C base pointer + chunk rows with ldc
+// kv gemm chunk launch (48 launches per inject; the C base pointer + chunk rows with ldc
 // 12288 keeps the C layout identical).  VRAM accounting reports adapter + workspace only;
 // per-batch scratch (rows 12 KB/token f16, kv output 48 KB/token f32, alpha/tau/keep vectors)
 // grows lazily and is NOT counted (transient, design doc section 5.2 row 2 counts the adapter
@@ -582,11 +588,13 @@ void ns_gather_rows(const NemosandDonor& d, int slot, const uint64_t* row_ids24,
 // Expected parity conditions (cuda_inject_parity, note section 5 L223 / design doc section
 // 3.2 row 3 - verified by the .216 selftest, kernel vs ns_inject_ref_one on the same f16
 // rows; locally evidenced by p24/p24_test.cpp on this box):
-//   1. max_err < 1e-5 over all (t, s, j): the only f32 deviations between the kernel and the
-//      CPU oracle are (a) the cublasGemmEx accumulation order, (b) the kernel's per-thread +
-//      tree reduction of sumsq and dot vs the oracle's sequential j loop, (c) device rsqrtf
-//      (2 ulp) vs the IEEE 1/sqrtf, (d) device expf vs glibc expf.  All are relative-error
-//      scale (~1e-7); the note's 1e-5 bound passed on the patch's real hardware.
+//   1. max_err < 1e-5 over all (t, s, j): P2-FIX (card t_58d004fa) makes the device
+//      pipeline BIT-IDENTICAL to the oracle by construction (deterministic kv gemm kernel
+//      sharing ns_gemm_acc_step, thread-0 sequential sums with the shared ns_mul_rn /
+//      ns_add_rn helpers, IEEE 1/sqrtf on both sides, and the shared deterministic exp), so
+//      the measured residual is expected to be exactly 0.0.  The R-P3 measured FAIL before
+//      the fix (2.26974487e-04 = 22.70x the bar on .216) came from the cublas accumulation
+//      order, amplified by the kv magnitude through out = x + gate*v.
 //   2. masked_err == 0.0 exactly (BE): for every (t, s) whose threshold branch returns
 //      exactly 0.0f (gate is not above tau), for keep == 0.0 (dead token, design doc section
 //      3.4) and for alpha == 0.0f (zero-touch, note section 4.2 L183), the stream values are

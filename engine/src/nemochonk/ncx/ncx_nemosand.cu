@@ -1,5 +1,6 @@
 // ncx_nemosand.cu - CUDA side of the NemoSand Engram graft: M4-Sparse adapter upload +
-// cublasGemmEx kv projection + k_nemosand_inject gating kernel (P2-4, card t_5d0a4649).
+// deterministic kv GEMM kernel + k_nemosand_inject gating kernel (P2-4 card t_5d0a4649;
+// P2-FIX card t_58d004fa replaced cublasGemmEx with the bit-matching k_nemosand_kv_gemm).
 //
 // ---- P2-4 structure ----
 //   ns_upload_adapter: loads the adapter bins through ns_load_adapter (ncx_nemosand.cpp,
@@ -32,20 +33,25 @@
 // ---- Expected parity conditions (cuda_inject_parity, note section 5 L223 / design doc
 // section 3.2 row 3; the .216 selftest compares k_nemosand_inject against
 // ns_inject_ref_one (ns_inject_math.cuh, the same f16 rows, f32 oracle) ----
-//   1. max_err < 1e-5 over all (t, s, j).  The ONLY f32 deviations are:
-//        (a) cublasGemmEx accumulation order vs the oracle's sequential gemm,
-//        (b) this kernel's per-thread 12-lane + warp/block tree reductions vs the oracle's
-//            sequential 3072-element loops (sumsq and dot),
-//        (c) device rsqrtf (approximate, 2 ulp) vs the IEEE 1.0f/sqrtf,
-//        (d) device expf vs glibc expf.
-//      All are ~1e-7 relative; the patch's real-hardware run of the same criterion (note
-//      section 5 L223) passes with the same budget.  p24/p24_test.cpp measures the oracle vs
-//      double pipeline error (< 1e-5 on real adapter data) on this box.
+//   1. max_err < 1e-5 over all (t, s, j)  -  P2-FIX (card t_58d004fa): the pipeline is now
+//      BIT-IDENTICAL to the oracle by construction, so the measured residual is expected to
+//      be exactly 0.0 (the criterion itself stays the note section 5 L223 bar).  The R-P3
+//      measured FAIL had two deviation sources, both amplified by the kv magnitude through
+//      out = x + gate*v, and both are removed:
+//        (a) the kv gemm: cublasGemmEx is replaced by the deterministic k_nemosand_kv_gemm,
+//            which shares ns_gemm_acc_step with the oracle's ns_ref_gemm_row (the measured
+//            cublas accumulation order was 2.26974487e-04 = 22.70x the bar on .216),
+//        (b) the inject sums: thread 0 runs the oracle's sequential j order with the shared
+//            ns_mul_rn/ns_add_rn helpers (the old 12-lane + warp/block tree reduction is
+//            gone), ns_rsqrt is the IEEE 1.0f/sqrtf pair on both sides, and the sigmoid exp
+//            runs ns_exp_det, the same deterministic implementation on both sides (the LCG
+//            contrast residual without a shared exp would sit at about 1e-5, since
+//            |v|*gate*2 ulp(expf) = 1286.9*0.8*0.040*2.384e-7 = 9.9e-6 on that data).
 //   2. max_masked_err == 0.0 exactly (BE): every branch above is a float comparison branch,
 //      so masked rows (gate == 0.0), dead tokens (keep == 0.0) and alpha == 0.0 write nothing.
 //   3. alpha == 0 / no donor / PREFILL_ONLY+decode: P2-5's engine branch skips
-//      prepare_batch/inject_layer entirely -> identical CUDA Graph structure -> identical
-//      generated tokens (note section 5 L224, design doc section 3.4).
+//      prepare_batch/inject_layer entirely, so the CUDA Graph structure stays identical and
+//      the generated tokens match the stock engine (note section 5 L224, design doc 3.4).
 //
 // ---- Layout facts (measured; see the hpp P2-4 section for the full derivation) ----
 //   - d_streams is [T][R][H] f32 with H fastest: U2 of the design doc section 6 RESOLVED by
@@ -54,9 +60,10 @@
 //   - kv output C is f32 col-major [12288, T] with ldc 12288: C[t * 12288 + r], keys at
 //     r = s * 3072 .. s * 3072 + 3071 for s of 0..2, val at r = 9216 .. 12287 (the patch's
 //     key/val view_3d layout, patch diff L1331-1334).
-//   - cublasGemmEx computes rows @ W^T as (CUBLAS_OP_T, CUBLAS_OP_N, m = 12288, n = T,
-//     k = 6144, A = W f16 lda 6144, B = rows f16 ldb 6144, C f32 ldc 12288,
-//     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT).
+//   - k_nemosand_kv_gemm computes rows @ W^T: one thread per (r, t), sequential d = 0..6143
+//     f32 accumulation through ns_inject::ns_gemm_acc_step (bit-matching the oracle's
+//     ns_ref_gemm_row; P2-FIX t_58d004fa replaced cublasGemmEx, whose accumulation order
+//     measured 2.26974487e-04 on .216, 22.70x the 1e-5 bar).
 //   - Kernel launch uses cudaLaunchKernel instead of the "angle-angle-angle" launcher syntax
 //     so this file keeps the chr62-free discipline of the ncx_nemosand sources (P2-3
 //     precedent); it is the identical runtime API.
@@ -67,10 +74,10 @@
 #include "ns_inject_math.cuh"
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #include <cuda_runtime.h>
-#include <cublas_v2.h>
 
 namespace ncx {
 
@@ -80,7 +87,6 @@ struct NsGpu {
     bool ready = false;
     bool slot0 = false;   // adapter uploaded for slot 0 (v0.1.0 always true after upload)
     bool slot1 = false;   // NEMOSAND_KV1_BIN/GATE1_BIN (absent for v0.1.0)
-    cublasHandle_t cublas = nullptr;
     // slot 0 weight: exactly one of the two (f16 path vs WKV_Q8 path)
     uint16_t* kv0_f16 = nullptr;   // [12288, 6144] f16, 144.0 MiB
     uint8_t* kv0_q8 = nullptr;     // [12288, 192] x 34 B Q8_0, 76.49 MiB
@@ -101,12 +107,18 @@ struct NsGpu {
     int cap_t = 0;
     uint64_t vram_fixed = 0;       // adapter + chunk workspace (ns_gpu_vram_bytes)
     bool err_logged = false;
+    // P4-5 firing-rate stats (NEMOSAND_STATS=1): device counter [pass, alive, dead] plus the
+    // host mirror read back after every inject launch.  Measurement-only: with the env unset
+    // the pointer stays null and every counter is skipped, so the default path is untouched.
+    unsigned long long* stat = nullptr;
+    unsigned long long stat_h[3] = {0, 0, 0};
+    uint64_t stat_calls = 0;
 };
 
 NsGpu ns_gpu;
 
 static constexpr int kDqArgs = 6;    // cudaLaunchKernel args array length (dequant kernel)
-static constexpr int kInjArgs = 16;  // cudaLaunchKernel args array length (inject kernel)
+static constexpr int kInjArgs = 17;  // cudaLaunchKernel args array length (inject kernel; P4-5 appends the stats pointer)
 
 void ns_gpu_err(const char* what, cudaError_t rc) {
     if (!ns_gpu.err_logged) {
@@ -116,108 +128,104 @@ void ns_gpu_err(const char* what, cudaError_t rc) {
     }
 }
 
-void ns_gpu_err_cublas(const char* what, cublasStatus_t rc) {
-    if (!ns_gpu.err_logged) {
-        ns_gpu.err_logged = true;
-        std::fprintf(stderr, "[nemosand] cublas error (%s): %d\n", what, (int)rc);
-    }
-}
-
-// Two block reductions in one pass (8 warps x 256 threads): v0/v1 are per-thread partial
-// sums; out0/out1 receive the block sums.  The tree order differs from the CPU oracle's
-// sequential loop - part (b) of the documented max_err budget.
-__device__ __forceinline__ float ns_warp_sum(float v) {
-    #pragma unroll
-    for (int off = 16; 0 < off; off /= 2) {
-        v += __shfl_down_sync(0xFFFFFFFFu, v, off);
-    }
-    return v;
-}
-
-__device__ __forceinline__ void ns_block_sum2(float v0, float v1, float* out0, float* out1) {
-    __shared__ float sh0[8];
-    __shared__ float sh1[8];
-    const int wid = (int)threadIdx.x / 32;
-    const int lane = (int)threadIdx.x % 32;
-    v0 = ns_warp_sum(v0);
-    v1 = ns_warp_sum(v1);
-    if (lane == 0) {
-        sh0[wid] = v0;
-        sh1[wid] = v1;
-    }
-    __syncthreads();
-    if (wid == 0) {
-        v0 = (lane < 8) ? sh0[lane] : 0.0f;
-        v1 = (lane < 8) ? sh1[lane] : 0.0f;
-        v0 = ns_warp_sum(v0);
-        v1 = ns_warp_sum(v1);
-        if (lane == 0) {
-            sh0[0] = v0;
-            sh1[0] = v1;
-        }
-    }
-    __syncthreads();
-    *out0 = sh0[0];
-    *out1 = sh1[0];
-}
+// (The old 12-lane + warp/block tree reduction helpers are gone: P2-FIX card t_58d004fa
+// runs the inject sums thread-0 sequential in the oracle's j order with the shared
+// ns_inject::ns_mul_rn / ns_add_rn helpers, so the sums are bit-identical to
+// ns_inject_ref_one.)
 
 }  // namespace
 
-// k_nemosand_inject: one block per (t, s) pair, 256 threads, 12 lanes each (H = 3072).
+// k_nemosand_inject: one block per (t, s) pair, 256 threads.  P2-FIX (card t_58d004fa):
+// thread 0 reproduces the oracle's sequential j-order sums (ns_inject_ref_one) with the
+// SAME shared helpers, so sx / sk / dotsum are bit-identical to the oracle; the 256-thread
+// write loop only spreads the element-wise adds (each lane reads then writes its own
+// element, so the result is bit-exact regardless of thread order).  The old 12-lane +
+// warp/block tree reduction is gone.
 // grid.x = T * R.  Layouts: streams [T][R][H] (so + base), kv row [T][4H] with keys at
-// s*H and val at R*H (koff / voff below), gate row [R][H] at s*H.
+// s*H and val at R*H, gate row [R][H] at s*H.
 __global__ void k_nemosand_inject(float* streams, const float* kv, const float* gate_w,
                                   const float* alpha_vec, const float* tau_vec,
                                   const float* keep_vec, const float* smask,
                                   float alpha_sc, float tau_sc, float smooth, float eps,
-                                  float inv_h, int gate_vec, int T, int H, int R) {
+                                  float inv_h, int gate_vec, int T, int H, int R,
+                                  unsigned long long* stat) {
     const int t = blockIdx.x / R;
     const int s = blockIdx.x % R;
     const float keep_t = keep_vec[t];
     const float alpha_t = (gate_vec != 0) ? alpha_vec[t] : alpha_sc;
+    // P4-5 firing-rate stats (stat != nullptr only): count the gate population per token at
+    // the s == 0 block (alive tokens reach the gate; dead ones cannot).  All atomics compile
+    // away when the pointer is null, so the default path stays bit-identical.
+    if (stat != nullptr && threadIdx.x == 0 && s == 0) {
+        atomicAdd(&stat[(keep_t == 0.0f || alpha_t == 0.0f) ? 2 : 1], 1ULL);
+    }
     // Zero-touch (design doc section 3.4): dead token or alpha == 0 -> never write anything.
     // This branch is what makes the alpha=0 path bit-identical to the stock engine.
-    if (keep_t == 0.0f || alpha_t == 0.0f) return;
+    if (keep_t == 0.0f || alpha_t == 0.0f) return;  // uniform: no thread returns early below
+    __shared__ float ns_gate_sh;
+    if (threadIdx.x == 0) {
+        const int so0 = (int)(t * R + s) * H;
+        const int koff0 = t * ((R + 1) * H) + s * H;
+        const float* x0 = streams + so0;
+        const float* k0 = kv + koff0;
+        float sx = 0.0f, sk = 0.0f;
+        for (int j = 0; j < H; ++j) {
+            sx = ns_inject::ns_add_rn(sx, ns_inject::ns_mul_rn(x0[j], x0[j]));
+            sk = ns_inject::ns_add_rn(sk, ns_inject::ns_mul_rn(k0[j], k0[j]));
+        }
+        const float rx = ns_inject::ns_rsqrt(sx / (float)H + eps);
+        const float rk = ns_inject::ns_rsqrt(sk / (float)H + eps);
+        const float* gw = gate_w + s * H;
+        float dotsum = 0.0f;
+        for (int j = 0; j < H; ++j) {
+            const float px = rx * x0[j];
+            const float pk = rk * k0[j];
+            dotsum = ns_inject::ns_add_rn(dotsum,
+                ns_inject::ns_mul_rn(ns_inject::ns_mul_rn(px, pk), gw[j]));
+        }
+        const float dot = dotsum * inv_h;
+        const float g = ns_inject::ns_signed_sqrt_sigmoid(dot);
+        const float tau_t = (gate_vec != 0) ? tau_vec[t] : tau_sc;
+        const float gtld = ns_inject::ns_sparse_gate_threshold(g, tau_t, smooth);
+        ns_gate_sh = ((gtld * keep_t) * smask[s]) * alpha_t;  // gating.py L91 order
+        if (stat != nullptr && ns_gate_sh != 0.0f) atomicAdd(&stat[0], 1ULL);  // gate pass
+    }
+    __syncthreads();
+    if (ns_gate_sh == 0.0f) return;  // masked stream: exactly zero contribution (BE)
     const int per = H / (int)blockDim.x;               // 256 threads x 12 lanes = 3072
     const int base = (int)threadIdx.x * per;
     const int so = (int)(t * R + s) * H + base;        // streams[t][s] block
-    const int koff = t * ((R + 1) * H) + s * H + base; // kv[t] keys for stream s
-    float x[12], k[12];
-    float sx = 0.0f, sk = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 12; ++i) {
-        x[i] = streams[so + i];
-        k[i] = kv[koff + i];
-        sx = sx + x[i] * x[i];
-        sk = sk + k[i] * k[i];
-    }
-    float sxs = 0.0f, sks = 0.0f;
-    ns_block_sum2(sx, sk, &sxs, &sks);
-    const float rx = ns_inject::ns_rsqrt(sxs / (float)H + eps);
-    const float rk = ns_inject::ns_rsqrt(sks / (float)H + eps);
-    float dsum = 0.0f;
-    const float* gw = gate_w + s * H + base;
-    #pragma unroll
-    for (int i = 0; i < 12; ++i) {
-        const float px = rx * x[i];
-        const float pk = rk * k[i];
-        dsum = dsum + px * pk * gw[i];
-    }
-    float dsum_t = 0.0f, unused = 0.0f;
-    ns_block_sum2(dsum, 0.0f, &dsum_t, &unused);
-    const float dot = dsum_t * inv_h;
-    const float g = ns_inject::ns_signed_sqrt_sigmoid(dot);
-    const float tau_t = (gate_vec != 0) ? tau_vec[t] : tau_sc;
-    const float gtld = ns_inject::ns_sparse_gate_threshold(g, tau_t, smooth);
-    const float gate = ((gtld * keep_t) * smask[s]) * alpha_t;  // gating.py L91 order
-    if (gate == 0.0f) return;  // masked stream: exactly zero contribution (BE)
-    const int voff = t * ((R + 1) * H) + R * H + base;          // val block (same for all s)
+    const int voff = t * ((R + 1) * H) + R * H + base; // val block (same for all s)
     float* ov = streams + so;
     #pragma unroll
     for (int i = 0; i < 12; ++i) {
-        const float p = kv[voff + i] * gate;  // mul first, then add (NOT fmaf)
-        ov[i] = x[i] + p;
+        const float xi = streams[so + i];  // pristine x: stream writes stay inside this block
+        const float p = ns_inject::ns_mul_rn(kv[voff + i], ns_gate_sh);  // mul first
+        ov[i] = ns_inject::ns_add_rn(xi, p);                             // then add (NOT fmaf)
     }
+}
+
+// k_nemosand_kv_gemm: rows @ W^T with the oracle's exact accumulation (P2-FIX card
+// t_58d004fa).  One thread per (output row r, token t): sequential d = 0..D-1 f32
+// accumulation through ns_inject::ns_gemm_acc_step, the SAME helper the oracle
+// ns_ref_gemm_row uses, so the device kv output is bit-identical to the oracle's kv_ref by
+// construction.  C is f32 col-major [NS_KV_ROWS, T] with ldc NS_KV_ROWS: out[row0 + r +
+// t * out_rows] (the full path passes row0 = 0 and out_rows = NS_KV_ROWS; the WKV_Q8 chunk
+// path passes the chunk's row0 with the same ldc, keeping the C layout identical to the
+// previous cublasGemmEx calls).
+__global__ void k_nemosand_kv_gemm(const uint16_t* w, const uint16_t* rows, float* out,
+                                   int T, int n_rows, int row0, int d_dim, int out_rows) {
+    const int64_t id = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+    if ((int64_t)n_rows * (int64_t)T <= id) return;
+    const int t = (int)(id / (int64_t)n_rows);
+    const int r = (int)(id % (int64_t)n_rows);
+    const uint16_t* wrow = w + (int64_t)r * (int64_t)d_dim;
+    const uint16_t* xrow = rows + (int64_t)t * (int64_t)d_dim;
+    float acc = 0.0f;
+    for (int d = 0; d < d_dim; ++d) {
+        acc = ns_inject::ns_gemm_acc_step(acc, wrow[d], xrow[d]);
+    }
+    out[(int64_t)row0 + (int64_t)r + (int64_t)t * (int64_t)out_rows] = acc;
 }
 
 // k_nemosand_wkv_dequant_q8: dequantizes one NS_WKV_CHUNK_ROWS chunk of the Q8_0 weight into
@@ -242,34 +250,40 @@ __global__ void k_nemosand_wkv_dequant_q8(const uint8_t* q8, uint16_t* dst, int 
 
 namespace {
 
-// rows @ W^T for the whole f16 weight (one gemm, C f32 [12288, T] ldc 12288).
-cublasStatus_t ns_gemm_kv(cublasHandle_t h, cudaStream_t st, int T, const uint16_t* w,
-                          const uint16_t* rows_in, float* out) {
-    cublasSetStream(h, st);
-    const float one = 1.0f;
-    const float zero = 0.0f;
-    return cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N,
-                        NS_KV_ROWS, T, NS_ROW_DIM,
-                        &one, w, CUDA_R_16F, NS_ROW_DIM,
-                        rows_in, CUDA_R_16F, NS_ROW_DIM,
-                        &zero, out, CUDA_R_32F, NS_KV_ROWS,
-                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+// rows @ W^T for the whole f16 weight (one kernel, C f32 [12288, T] ldc 12288).  P2-FIX
+// (card t_58d004fa): cublasGemmEx is REPLACED by the deterministic bit-matching kernel -
+// the R-P3 measured FAIL (real max_err=2.26974487e-04 = 22.70x the 1e-5 bar) came from the
+// cublas accumulation order vs the oracle's sequential gemm, amplified by the kv magnitude
+// (out = x + gate*v).  k_nemosand_kv_gemm shares ns_gemm_acc_step with the oracle
+// (ns_ref_gemm_row), so the device kv is bit-identical to the oracle's kv_ref.
+cudaError_t ns_gemm_kv(cudaStream_t st, int T, const uint16_t* w, const uint16_t* rows_in,
+                       float* out) {
+    const int n_rows = NS_KV_ROWS;
+    const int row0 = 0;
+    const int d_dim = NS_ROW_DIM;
+    const int out_rows = NS_KV_ROWS;
+    const void* fn = (const void*)k_nemosand_kv_gemm;
+    void* args[8] = {(void*)&w,      (void*)&rows_in,  (void*)&out,   (void*)&T,
+                     (void*)&n_rows, (void*)&row0,     (void*)&d_dim, (void*)&out_rows};
+    const int grid = (T * NS_KV_ROWS + 255) / 256;
+    return cudaLaunchKernel(fn, dim3(grid), dim3(256), args, 0, st);
 }
 
-// rows @ chunk^T for one WKV_Q8 chunk: A = the chunk f16 [rows, 6144] (col-major [6144, rows],
-// lda 6144), C base = out + row0 with the SAME ldc 12288, so the chunk lands at
-// out[row0 + r + t * 12288] and the C layout stays identical to the single-call path.
-cublasStatus_t ns_gemm_kv_chunk(cublasHandle_t h, cudaStream_t st, int T, int row0, int rows,
-                                const uint16_t* wchunk, const uint16_t* rows_in, float* out) {
-    cublasSetStream(h, st);
-    const float one = 1.0f;
-    const float zero = 0.0f;
-    return cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N,
-                        rows, T, NS_ROW_DIM,
-                        &one, wchunk, CUDA_R_16F, NS_ROW_DIM,
-                        rows_in, CUDA_R_16F, NS_ROW_DIM,
-                        &zero, out + row0, CUDA_R_32F, NS_KV_ROWS,
-                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+// rows @ chunk^T for one WKV_Q8 chunk: A = the chunk f16 [rows, 6144] (row-major [rows, D],
+// stride D), C base = out + row0 with the SAME ldc 12288, so the chunk lands at
+// out[row0 + r + t * 12288] and the C layout stays identical to the full-weight path.  The
+// per-output accumulation order over d is unchanged by the chunking, so the chunk path is
+// bit-identical to the oracle for those rows too.
+cudaError_t ns_gemm_kv_chunk(cudaStream_t st, int T, int row0, int rows,
+                             const uint16_t* wchunk, const uint16_t* rows_in, float* out) {
+    const int n_rows = rows;
+    const int d_dim = NS_ROW_DIM;
+    const int out_rows = NS_KV_ROWS;
+    const void* fn = (const void*)k_nemosand_kv_gemm;
+    void* args[8] = {(void*)&wchunk,   (void*)&rows_in,  (void*)&out,   (void*)&T,
+                     (void*)&n_rows,   (void*)&row0,     (void*)&d_dim, (void*)&out_rows};
+    const int grid = (T * rows + 255) / 256;
+    return cudaLaunchKernel(fn, dim3(grid), dim3(256), args, 0, st);
 }
 
 bool ns_gpu_grow(int T, std::string& err) {
@@ -309,13 +323,6 @@ bool ns_upload_adapter(const NemosandConfig& cfg, uint64_t& vram_out, std::strin
     }
     NemosandAdapter ad;
     if (!ns_load_adapter(cfg, ad, err)) return false;
-    if (ns_gpu.cublas == nullptr) {
-        const cublasStatus_t rc = cublasCreate(&ns_gpu.cublas);
-        if (rc != CUBLAS_STATUS_SUCCESS) {
-            err = "[nemosand] cublasCreate failed";
-            return false;
-        }
-    }
     uint64_t vram = 0;
     cudaError_t rc;
     // slot 0 (the v0.1.0 distribution)
@@ -368,6 +375,15 @@ bool ns_upload_adapter(const NemosandConfig& cfg, uint64_t& vram_out, std::strin
     rc = cudaMemcpy(ns_gpu.smask, smask_host, (size_t)NS_WIDE_R * 4, cudaMemcpyHostToDevice);
     if (rc != cudaSuccess) { err = std::string("[nemosand] cudaMemcpy smask: ") + cudaGetErrorString(rc); return false; }
     vram += (uint64_t)NS_WIDE_R * 4;
+    // P4-5 firing-rate stats: one 24 B device counter when NEMOSAND_STATS=1
+    const char* st_env = std::getenv("NEMOSAND_STATS");
+    if (st_env != nullptr && st_env[0] == '1') {
+        rc = cudaMalloc((void**)&ns_gpu.stat, 3 * sizeof(unsigned long long));
+        if (rc != cudaSuccess) { err = std::string("[nemosand] cudaMalloc stats: ") + cudaGetErrorString(rc); return false; }
+        rc = cudaMemset(ns_gpu.stat, 0, 3 * sizeof(unsigned long long));
+        if (rc != cudaSuccess) { err = std::string("[nemosand] stats memset: ") + cudaGetErrorString(rc); return false; }
+        std::fprintf(stderr, "[nemosand] firing-rate stats enabled (NEMOSAND_STATS=1)\n");
+    }
     ns_gpu.slot0 = true;
     ns_gpu.slot1 = ad.slot1_present;
     ns_gpu.vram_fixed = vram;
@@ -425,7 +441,7 @@ void ns_inject_layer(int lid, void* st, float* streams) {
     cudaMemcpyAsync(ns_gpu.keep, b->keep0.data(), (size_t)T * 4, cudaMemcpyHostToDevice, stream);
     // 2. kv gemm: C[12288, T] f32 = rows f16 @ W^T (note section 4.2 L178).  WKV_Q8 runs 48
     //    dequant+gemm chunk pairs; the C base pointer keeps the ldc 12288 layout.
-    cublasStatus_t rc = CUBLAS_STATUS_SUCCESS;
+    cudaError_t rc = cudaSuccess;
     if (slot == 0) {
         if (ns_gpu.kv0_q8 != nullptr) {
             const int row_blocks = NS_KV_ROW_BLOCKS;
@@ -440,13 +456,13 @@ void ns_inject_layer(int lid, void* st, float* streams) {
                                           (void*)&row_blocks, (void*)&NS_ROW_DIM};
                 cudaError_t lrc = cudaLaunchKernel(fn, dim3(grid), dim3(256), args_dq, 0, stream);
                 if (lrc != cudaSuccess) { ns_gpu_err("wkv dequant launch", lrc); return; }
-                rc = ns_gemm_kv_chunk(ns_gpu.cublas, stream, T, c0, rows, ns_gpu.wkv_chunk,
-                                      ns_gpu.rows, ns_gpu.kvout);
-                if (rc != CUBLAS_STATUS_SUCCESS) { ns_gpu_err_cublas("wkv chunk gemm", rc); return; }
+                rc = ns_gemm_kv_chunk(stream, T, c0, rows, ns_gpu.wkv_chunk, ns_gpu.rows,
+                                      ns_gpu.kvout);
+                if (rc != cudaSuccess) { ns_gpu_err("wkv chunk gemm", rc); return; }
             }
         } else {
-            rc = ns_gemm_kv(ns_gpu.cublas, stream, T, ns_gpu.kv0_f16, ns_gpu.rows, ns_gpu.kvout);
-            if (rc != CUBLAS_STATUS_SUCCESS) { ns_gpu_err_cublas("kv gemm", rc); return; }
+            rc = ns_gemm_kv(stream, T, ns_gpu.kv0_f16, ns_gpu.rows, ns_gpu.kvout);
+            if (rc != cudaSuccess) { ns_gpu_err("kv gemm", rc); return; }
         }
     } else if (ns_gpu.slot1) {
         if (ns_gpu.kv1_q8 != nullptr) {
@@ -463,13 +479,13 @@ void ns_inject_layer(int lid, void* st, float* streams) {
                                           (void*)&row_blocks, (void*)&NS_ROW_DIM};
                 cudaError_t lrc = cudaLaunchKernel(fn, dim3(grid), dim3(256), args_dq, 0, stream);
                 if (lrc != cudaSuccess) { ns_gpu_err("wkv dequant launch", lrc); return; }
-                rc = ns_gemm_kv_chunk(ns_gpu.cublas, stream, T, c0, rows, ns_gpu.wkv_chunk,
-                                      ns_gpu.rows, ns_gpu.kvout);
-                if (rc != CUBLAS_STATUS_SUCCESS) { ns_gpu_err_cublas("wkv chunk gemm", rc); return; }
+                rc = ns_gemm_kv_chunk(stream, T, c0, rows, ns_gpu.wkv_chunk, ns_gpu.rows,
+                                      ns_gpu.kvout);
+                if (rc != cudaSuccess) { ns_gpu_err("wkv chunk gemm", rc); return; }
             }
         } else {
-            rc = ns_gemm_kv(ns_gpu.cublas, stream, T, ns_gpu.kv1_f16, ns_gpu.rows, ns_gpu.kvout);
-            if (rc != CUBLAS_STATUS_SUCCESS) { ns_gpu_err_cublas("kv gemm", rc); return; }
+            rc = ns_gemm_kv(stream, T, ns_gpu.kv1_f16, ns_gpu.rows, ns_gpu.kvout);
+            if (rc != cudaSuccess) { ns_gpu_err("kv gemm", rc); return; }
         }
     } else {
         return;  // no slot-1 adapter (v0.1.0): slot 1 never injects
@@ -490,9 +506,25 @@ void ns_inject_layer(int lid, void* st, float* streams) {
                             (void*)&tau_sc,       (void*)&smooth,
                             (void*)&eps,          (void*)&inv_h,
                             (void*)&gate_vec,     (void*)&T,
-                            (void*)&NS_WIDE_H,    (void*)&NS_WIDE_R};
+                            (void*)&NS_WIDE_H,    (void*)&NS_WIDE_R,
+                            (void*)&ns_gpu.stat};
     cudaError_t lrc = cudaLaunchKernel(fn, dim3(T * NS_WIDE_R), dim3(256), args, 0, stream);
     if (lrc != cudaSuccess) { ns_gpu_err("inject launch", lrc); }
+    // P4-5 firing-rate stats (NEMOSAND_STATS=1): read the [pass, alive, dead] counters back
+    // after the launch and log the cumulative gate-pass ratio (measurement-only; the sync
+    // stalls the stream on purpose so the log line matches the just-submitted call).
+    if (ns_gpu.stat != nullptr && lrc == cudaSuccess) {
+        cudaMemcpyAsync(ns_gpu.stat_h, ns_gpu.stat, 3 * sizeof(unsigned long long),
+                        cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        ++ns_gpu.stat_calls;
+        const double alive_f = (double)ns_gpu.stat_h[1];
+        const double rate = (alive_f == 0.0) ? 0.0 : (double)ns_gpu.stat_h[0] / alive_f;
+        std::fprintf(stderr,
+                     "[nemosand] stats: call=%llu pass=%llu alive=%llu dead=%llu rate=%.6f\n",
+                     (unsigned long long)ns_gpu.stat_calls, ns_gpu.stat_h[0],
+                     ns_gpu.stat_h[1], ns_gpu.stat_h[2], rate);
+    }
 }
 
 // ==== P2-6 (card t_23d3f12a): gate 3 cuda_inject_parity (design doc section 3.2 row 3) ====
@@ -500,6 +532,11 @@ void ns_inject_layer(int lid, void* st, float* streams) {
 // Spec (hpp P2-6 section + the full output format spec in ncx_nemosand.cpp P2-6):
 //   k_nemosand_inject vs the CPU oracle ns_inject_ref_one (ns_inject_math.cuh) on the SAME
 //   dequantized f16 rows; PASS when max_err < 1e-5 AND masked_err == 0.0 (bit-exact).
+//   P2-FIX (card t_58d004fa): the device pipeline is now bit-identical to the oracle by
+//   construction (deterministic kv gemm kernel sharing ns_gemm_acc_step, thread-0
+//   sequential sums with the shared ns_mul_rn/ns_add_rn helpers, IEEE 1/sqrtf, and the
+//   shared deterministic exp), so the measured residual is expected to be exactly 0.0 on
+//   .216; the R-P3 run measured 2.26974487e-04 (cublas accumulation order) before the fix.
 //   Inputs: T = 4 tokens x 24 columns x 256 dims, each column a synthetic raw bin row
 //   (E4M3 data + E8M0 scale) dequantized by ns_dequant_raw_bin_row and f16-packed with
 //   ns_f32_to_f16_rn - so the raw bin manifest path feeds the gate 3 input.  The kv weight
@@ -508,14 +545,16 @@ void ns_inject_layer(int lid, void* st, float* streams) {
 //   the parity does not depend on which.  3 configs:
 //     A: alpha .80 / tau .05 / keep {1,1,0,1} / smask {0,0,1}  (3 written blocks, the
 //        max_err population; 9 masked blocks: smask 8 + keep 0)
-//     B: alpha .80 / tau .95 (every stream gate lands below tau: the wide-margin masked
-//        case, 12 masked blocks; the kernel-vs-oracle dot difference is ~1e-7 relative and
-//        the margin is ~0.3, so no threshold flip is possible)
+//     B: alpha .80 / tau .95 (every stream gate lands below tau on the real adapter: the
+//        wide-margin masked case, 12 masked blocks; the LCG fallback writes 2 blocks above
+//        tau - measured on .216, and the dot is bit-identical to the oracle after P2-FIX,
+//        so no threshold flip is possible in either case)
 //     C: alpha 0 (zero-touch: the kernel returns before any write, out == x bit-for-bit)
 //   The masked verdict uses the ORACLE's gate (the reference); a threshold flip would show
 //   up as masked_err != 0.0 and fail the gate honestly.
 //   This function never touches the engine's ns_gpu state: it allocates its own buffers
-//   and a local cublas handle and frees everything before returning.
+//   and frees everything before returning (the kv gemm is the deterministic kernel, so no
+//   cublas handle exists anymore).
 //
 // chr62 discipline: no chr(62) character (unsigned division instead of shifts, reversed
 // comparisons, cudaLaunchKernel args array instead of the angle-angle-angle launcher).
@@ -658,7 +697,6 @@ bool ns_selftest_inject_parity(NsSelftestInjectResult& out) {
     float* tau_dev = nullptr;
     float* keep_dev = nullptr;
     float* smask_dev = nullptr;
-    cublasHandle_t cub = nullptr;
     size_t streams_bytes = (size_t)T * (size_t)R * (size_t)H * sizeof(float);
     std::vector<float> x_ref((size_t)T * (size_t)R * (size_t)H);
     std::vector<float> ref_out((size_t)T * (size_t)R * (size_t)H);
@@ -693,17 +731,14 @@ bool ns_selftest_inject_parity(NsSelftestInjectResult& out) {
         rc = cudaMemcpy(gate_dev, gate_h.data(), (size_t)R * (size_t)H * sizeof(float),
                         cudaMemcpyHostToDevice);
         if (rc != cudaSuccess) { fail = "memcpy gate"; break; }
-        if (cublasCreate(&cub) != CUBLAS_STATUS_SUCCESS) { fail = "cublasCreate"; break; }
-        const cublasStatus_t grc = ns_gemm_kv(cub, (cudaStream_t)0, T, w_dev, rows_dev,
-                                              kv_dev);
-        if (grc != CUBLAS_STATUS_SUCCESS) { fail = "cublas gemm"; break; }
+        const cudaError_t grc = ns_gemm_kv((cudaStream_t)0, T, w_dev, rows_dev, kv_dev);
+        if (grc != cudaSuccess) { fail = "kv gemm launch"; break; }
         rc = cudaDeviceSynchronize();
         if (rc != cudaSuccess) { fail = "gemm sync"; break; }
     }
     if (fail != nullptr) {
         out.err = std::string("selftest CUDA setup: ") + fail + " (" +
                   cudaGetErrorString(rc) + ")";
-        if (cub != nullptr) cublasDestroy(cub);
         cudaFree(w_dev);
         cudaFree(rows_dev);
         cudaFree(kv_dev);
@@ -732,7 +767,7 @@ bool ns_selftest_inject_parity(NsSelftestInjectResult& out) {
     double masked_err = 0.0;
     bool ran_ok = true;
     std::string run_err;
-    const int kInj = 16;
+    const int kInj = 17;
     for (int ci = 0; ci < 3 && ran_ok; ++ci) {
         const NsTstCfg& cf = cfgs[ci];
         // pristine stream values x (the oracle input AND the kernel input)
@@ -769,13 +804,14 @@ bool ns_selftest_inject_parity(NsSelftestInjectResult& out) {
         float tau_sc = 0.0f;
         float smooth = 0.0f;     // v0.1.0 rectification temperature is 0
         int gate_vec = 1;
+        unsigned long long* st_null = nullptr;  // P4-5 stats pointer: selftest counts nothing
         const void* fn = (const void*)k_nemosand_inject;
         void* args[kInj] = {(void*)&streams_dev, (void*)&kv_dev,     (void*)&gate_dev,
                             (void*)&alpha_dev,   (void*)&tau_dev,    (void*)&keep_dev,
                             (void*)&smask_dev,   (void*)&alpha_sc,   (void*)&tau_sc,
                             (void*)&smooth,      (void*)&eps,        (void*)&inv_h,
                             (void*)&gate_vec,    (void*)&T,          (void*)&H,
-                            (void*)&R};
+                            (void*)&R,           (void*)&st_null};
         rc = cudaLaunchKernel(fn, dim3(T * R), dim3(256), args, 0, (cudaStream_t)0);
         if (rc != cudaSuccess) { ran_ok = false; run_err = "inject launch"; break; }
         rc = cudaDeviceSynchronize();
@@ -815,7 +851,6 @@ bool ns_selftest_inject_parity(NsSelftestInjectResult& out) {
     if (!ran_ok) {
         out.err = "selftest inject run: " + run_err + " (" + cudaGetErrorString(rc) + ")";
     }
-    cublasDestroy(cub);
     cudaFree(w_dev);
     cudaFree(rows_dev);
     cudaFree(kv_dev);

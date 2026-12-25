@@ -5,8 +5,11 @@
 // be syntax-checked on the no-CUDA box (g++ -std=c++20 -fsyntax-only).  The Windows branch is
 // guarded with _WIN32 and compiled on .216 in P3; the Linux branch is compiled here and checked.
 //
-// Provenance of the donor format facts (all measured, design doc section 2.1):
-//   raw bin 96 B header: magic "DSV1EN41" (8 B), version u32@8 = 1, rows u64@24 (duplicated at
+// Provenance of the donor format facts (all measured, design doc section 2.1; the u32@8
+//   field re-measured 2026-12-24 on the real l1 AND l14 bins, P4-2 card t_2206493c):
+//   raw bin 96 B header: magic "DSV1EN41" (8 B), layer id u32@8 (l1 bin = 1, l14 bin = 14:
+//   the design doc's "version u32@8 = 1" was measured on the l1 bin only, where layer 1
+//   coincides with the assumed version), rows u64@24 (duplicated at
 //   u64@32), row_bytes u64@40 = 264, bytes 48..95 zero.  Row data starts at byte 4096 (96 B
 //   header + 4000 B zero pad).  Size identity: 4096 + rows * 264 == file size (l1: 4096 +
 //   384006168 * 264 = 101377632448, l14: 4096 + 384016682 * 264 = 101380408144, both exact).
@@ -423,12 +426,17 @@ static bool ns_probe_rawbin(const std::filesystem::path& path, uint64_t& rows_ou
         err = "[nemosand] raw bin magic mismatch (expect DSV1EN41): " + path.string();
         return false;
     }
-    const uint32_t version = ns_rd_u32(head + 8);
+    const uint32_t layer = ns_rd_u32(head + 8);
     const uint64_t rows = ns_rd_u64(head + 24);
     const uint64_t rows_dup = ns_rd_u64(head + 32);
     const uint64_t row_bytes = ns_rd_u64(head + 40);
-    if (version != 1) {
-        err = "[nemosand] raw bin version " + std::to_string(version) + " != 1: " + path.string();
+    // u32@8 is the donor layer id (measured on the real bins, P4-2 t_2206493c): the l1 bin
+    // carries 1, the l14 bin carries 14 - the slot's ple layer, not a format version (the
+    // design doc's "version u32@8 = 1" generalised the l1 measurement by mistake).
+    if (layer != NS_ACTIVE_LID0 && layer != NS_ACTIVE_LID1) {
+        err = "[nemosand] raw bin layer id " + std::to_string(layer) +
+              " is not a ple layer (expect " + std::to_string(NS_ACTIVE_LID0) + " or " +
+              std::to_string(NS_ACTIVE_LID1) + "): " + path.string();
         return false;
     }
     if (row_bytes != NS_RAW_BIN_ROW_BYTES) {
@@ -737,9 +745,9 @@ void ns_close_donor(NemosandDonor& donor) {
 // returns before any work, so the CUDA Graph segmentation and the generated tokens match the
 // stock engine 100%.
 
-// HIP builds exclude ncx_nemosand.cu (cublasGemmEx + cudaLaunchKernel are CUDA-only), so the
-// disabled-side stubs live here and the ncx hooks link and gate off - the same contract as a
-// failed upload on the CUDA build.
+// HIP builds exclude ncx_nemosand.cu (k_nemosand_kv_gemm + cudaLaunchKernel are CUDA-only),
+// so the disabled-side stubs live here and the ncx hooks link and gate off - the same contract
+// as a failed upload on the CUDA build.
 #if defined(STRATA_USE_HIP)
 bool ns_upload_adapter(const NemosandConfig&, uint64_t& vram_out, std::string&) {
     vram_out = 0;
@@ -967,7 +975,22 @@ bool ns_maybe_auto_init(const std::string& model_path) {
         return false;
     }
     uint64_t vram = 0;
-    if (!ns_upload_adapter(cfg, vram, err)) {
+    // P4-4fix: alpha=0 zero-touch must reserve zero VRAM.  When every configured
+    // alpha is 0 and NEMOSAND_ENV_OVERRIDE is off, the alpha can never become
+    // nonzero mid-run (ns_apply_env re-reads only under env override) and the
+    // engine-level skip already no-ops every inject hook, yet ns_upload_adapter
+    // still reserved ~79.5 MiB BEFORE setup_experts - the expert pool then lost
+    // 25 slots (measured POOL 2448 vs 2423 on .216, P4-4) and out-of-pool experts
+    // fell to the CPU avx2 path, breaking bit parity with the unmodified ncx.
+    // Skipping the upload leaves the load-time VRAM state identical to vanilla,
+    // so the pool plan matches bit-for-bit; ns_gpu stays not-ready and
+    // ns_inject_layer returns exactly as the alpha_possible=false path does.
+    // alpha!=0 runs (or env-override runs, where alpha may flip mid-run) upload
+    // exactly as before - the P4-2/P4-5 ACTIVE/firing behavior is untouched.
+    if (!ns_alpha_possible(cfg) && !cfg.env_override) {
+        ns_log("[nemosand] zero-touch (alpha=0, env override off): sidecar VRAM "
+               "upload skipped - the sidecar reserves no VRAM (spec note section 5 L183)");
+    } else if (!ns_upload_adapter(cfg, vram, err)) {
         ns_log(err.c_str());
         ns_log("[nemosand] DISABLED: adapter upload failed (engine continues donor-less)");
         delete ns_rt.rtok;
@@ -3324,7 +3347,7 @@ bool NsEngramMeta::load(const std::string& path, std::string& err) {
 //
 // The host-only half of the adapter path stays here (P2-1 pattern: zero CUDA dependency, so
 // the loader + requant are syntax-checkable and testable on the no-CUDA box; p24/p24_test.cpp
-// exercises them against the real v0.1.0 distribution).  The .cu half (upload + cublasGemmEx +
+// exercises them against the real v0.1.0 distribution).  The .cu half (upload + kv GEMM +
 // k_nemosand_inject) lives in ncx_nemosand.cu.
 //
 // File resolution (design doc section 4.2 rows NEMOSAND_KV_BIN/GATE_BIN/ADAPTER_DIR):
