@@ -27330,6 +27330,7 @@ int main(int argc, char** argv) {
             // (</think>) came first, with the session at exactly what was emitted (serve_hold_remaining); DONE says "hold".
             // Absent = as before.  An older engine skips the key (unknown keys are skipped), and says no "hold" in READY.
             long long req_hold_n = -1, req_hold_id = -1;
+            bool req_mask = false;   // mask=1: serve/constrain.py answers MQ before every window (token_mask.hpp)
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
@@ -35067,7 +35068,7 @@ int main(int argc, char** argv) {
                 }
                 if (gm_on) ver.set_token_mask(nullptr, 0);
                 a = strata::core::mask_cut_accepted(outv.data(), a, gm_cut);   // free window: nothing past </think>
-                if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
+                if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens; the mask cut above already capped a)
                     std::vector<int32_t> fol_tg((size_t) a + 1, -1);
                     for (int i = 0; i <= a; ++i) {
                         const int64_t fi = produced_n + i - (merged ? T - 1 : 0);
