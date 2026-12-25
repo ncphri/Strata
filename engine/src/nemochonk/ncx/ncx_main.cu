@@ -22,6 +22,7 @@
 #include "ncx_elastic_hip.hpp"
 #include "ncx_peer.hpp"
 #include "ncx_vision.hpp"
+#include "ncx_nemosand.hpp"
 #include "nc_pdl.cuh"
 
 #ifndef NCX_VERSION
@@ -1957,6 +1958,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     }
     (void)used0;
     if (d_stage) { CK(cudaFree(d_stage)); d_stage = nullptr; stage_cap = 0; }  // upload staging is not part of the steady footprint
+    ncx::ns_maybe_auto_init(path);
+    bytes_trunk += ncx::ns_vram_bytes();
     setup_experts();
     reset();
     size_t fb = 0, tb = 0;
@@ -3608,6 +3611,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
         if (c > 0) CK(cudaStreamSynchronize(st));
         embed_rows(ids + off, Tc);
         nc_embed_to_wide_streams(d_emb, d_lm_streams + (size_t)off * R * H, Tc, H, R, st);
+        ncx::ns_prepare_batch(pos + off, ids + off, Tc, st, d_lm_streams + (size_t)off * R * H);
     }
     // Step 1: inter-layer double-buffered staging runner across ALL MoE layers (zero host sync!)
     static const bool nocopy = std::getenv("NCX_PP_NOCOPY") != nullptr;
@@ -3650,6 +3654,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
                     nc_clamped_relu2_inplace(d_dense_inter, (int64_t)Tc * 12288, CLAMP, st);
                     qlin_write(l.d_w2, d_dense_inter, Tc, false, l.f_write, l.f_ret, d_ffn_out, nullptr);
                 }
+                if (ncx::ns_active_lid(l.lid)) ncx::ns_inject_layer(l.lid, st, d_streams);
             }
             continue;
         }
@@ -3720,6 +3725,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
             qlin(l.sh_w1, d_ffn_in, Tc, d_shared_inter);
             qlin_act(l.sh_w2, d_shared_inter, Tc, d_shared_out);
             nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, Tc, H, R, st, pack.is_gguf);
+            if (ncx::ns_active_lid(l.lid)) ncx::ns_inject_layer(l.lid, st, d_streams);
         }
     }
     d_streams = saved_streams;
@@ -4430,6 +4436,7 @@ void Engine::reset() {
         }
     }
     CK(cudaStreamSynchronize(st));
+    ncx::ns_reset_history();
     kv_trim();
     if (kv_elastic) {  // the context is empty again: give the KV memory back and restore any trimmed hot-pool chunks
         const size_t before = kv_arena.mapped_bytes();
@@ -4642,6 +4649,7 @@ void Engine::forward(const int* ids, int T) {
     if (peer) peer->begin_token(T, CLAMP);  // direct mode: the peer card runs the whole step as one graph, handshakes by mailbox
     embed_rows(ids, T);
     nc_embed_to_wide_streams(d_emb, d_streams, T, H, R, st);
+    ncx::ns_prepare_batch(pos, ids, T, st, d_streams);
     int bi = 0;
     static const int dbgp = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes: 4 = no GDP layers, 8 = no shared experts, 16 = no router/down/up of the routed branch
     static const bool wstep_env = !std::getenv("NCX_WIDE_STEP") || std::atoi(std::getenv("NCX_WIDE_STEP")) != 0;
@@ -4971,9 +4979,9 @@ void Engine::forward(const int* ids, int T) {
     const bool graphs = use_graph && acfg.graphs && T <= acfg.graph_max_t && (tier.full || direct_pin_ok) && (!peer || peer->use_direct(T)) && taps_dir.empty() && !prof;
     const int nl = (int)L.size();
     for (int i = 0; i < nl;) {
-        if (graphs && L[(size_t)i].mixer != 2) {
+        if (graphs && L[(size_t)i].mixer != 2 && !ncx::ns_decode_skip() && !ncx::ns_active_lid(L[(size_t)i].lid)) {
             int j = i;
-            while (j < nl && L[(size_t)j].mixer != 2) ++j;
+            while (j < nl && L[(size_t)j].mixer != 2 && !ncx::ns_decode_skip() && !ncx::ns_active_lid(L[(size_t)j].lid)) ++j;
             const uint64_t key = ((uint64_t)i * 1000 + (uint64_t)j) * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u);
             cudaGraphExec_t ge = nullptr;
             for (auto& g : seg_graphs) if (g.first == key) ge = g.second;
@@ -4994,6 +5002,11 @@ void Engine::forward(const int* ids, int T) {
             continue;
         }
         run_layer(L[(size_t)i]);
+        if (!ncx::ns_decode_skip() && ncx::ns_active_lid(L[(size_t)i].lid)) {
+            if (pw.u0) nc_wide_write(d_streams, pw.u0, pw.u1, pw.wp, pw.rp, MAX_FORGET, T, H, R, st, pack.is_gguf);
+            pw = {};
+            ncx::ns_inject_layer(L[(size_t)i].lid, st, d_streams);
+        }
         if (!taps_dir.empty() && pos == 0) {
             const int nt = std::min(T, 24);
             std::vector<float> h((size_t)nt * R * H);
@@ -5324,6 +5337,8 @@ int main(int argc, char** argv) {
         else if (a == "--peer-staged") peer_staged_arg = true;
         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
         else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
+        else if (a.rfind("--", 0) == 0)
+            std::fprintf(stderr, "[nemosand] ignore unknown flag %s\n", a.c_str());
     }
     if (!gpu_ids_arg.empty() || gpus_arg > 0) {
         std::vector<int> req_ids = gpu_ids_arg.empty() ? std::vector<int>{} : parse_ids(gpu_ids_arg);
@@ -5356,6 +5371,7 @@ int main(int argc, char** argv) {
         if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)) { ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls); ncx::arch_vram_rules(ac0, ai0); ncx::arch_apply_env(ac0); tmax = ac0.default_tmax; if (!std::getenv("NCX_TMAX") && ai0.vram_bytes < (size_t)10 << 30) tmax = std::min(tmax, 512); }  // a big prefill chunk costs scratch VRAM: cards under 10 GiB keep 512 at most (nc-vast: 5080 15.5 GiB prefill 402 -> 430 tok/s at 1024, decode unchanged)
     }
     if (cmd == "s5check") return cmd_s5check(model);
+    if (cmd == "nemosand-selftest") return ncx::ns_cmd_selftest(model);
     if (cmd == "info") return cmd_info(model, info_kv);
     if (cmd == "plan") {
         Engine pe;
