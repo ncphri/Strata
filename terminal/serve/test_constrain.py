@@ -21,8 +21,10 @@ import urllib.request
 from pathlib import Path
 
 from serve import constrain as C
+from serve import frontend as FE
+from serve import responses as R
 from serve.frontend import ChatTemplate
-from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine, serve
+from serve.server import IM_END, ByteTokenizer, MockEngine, Service, StrataEngine, serve
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ChatTemplate(ROOT / "serve/chat_template.jinja")
@@ -36,6 +38,13 @@ CALL = ("Let me look.\n</think>\n\nChecking.\n\n<tool_call>\n<function=exec_comm
         "</parameter>\n</function>\n</tool_call>")
 
 
+# --- T3d: the mock tokenizer with <tool_call> as ONE special token, as the real Qwen vocabulary has it
+# (the server's ByteTokenizer stand-in has no tag token, so vocab.single(TOOL_CALL) -> None there and a
+# name-enumerated call can never feed the tag as one token; appended last, existing ids are unchanged).
+class TagTokenizer(ByteTokenizer):
+    SPECIALS = ByteTokenizer.SPECIALS + ["<tool_call>"]
+
+
 # ------------------------------------------------------------------------------------------------ the masks
 @need
 class Masks(unittest.TestCase):
@@ -43,6 +52,7 @@ class Masks(unittest.TestCase):
 
     def setUp(self):
         stop = set(self.tok.encode("<|im_end|>", parse_special=True) + self.tok.encode("<|endoftext|>", parse_special=True))
+        self.stop = stop                                  # saved for enum_setup (additive, no behavior change)
         self.vocab = C.Vocab(self.tok, stop)
 
     def replay(self, script, tools=False, armed=True, rf=FMT):
@@ -163,6 +173,62 @@ class Masks(unittest.TestCase):
         self.assertIsNotNone(c.failed)
         self.assertEqual(c.reply(), "MF")
 
+    # --- T3b: the name enum (T3a opt-in, STRATA_TOOL_NAME_ENUM=1) ---
+    def enum_setup(self, names):
+        """A name-enumerated constraint over TOOLS' declared names + `names`, as the server builds it
+        when STRATA_TOOL_NAME_ENUM=1 (serve/server.py: grammar(..., tool_names=names), name_enum=True).
+        Built on a TagTokenizer vocab (the real Qwen vocabulary has <tool_call> as ONE special token;
+        the plain ByteTokenizer stand-in does not, so c.tool_call would be None there).  The class
+        attribute self.vocab stays the plain ByteTokenizer one for every other test."""
+        tool_names = C.safe_tool_names(TOOLS) + [n for n in names if n not in C.safe_tool_names(TOOLS)]
+        vt = C.Vocab(TagTokenizer(), self.stop)
+        c = C.Constraint(vt, C.grammar(FMT, True, vt, tool_names=tool_names),
+                         armed=True, name_enum=True)
+        return tool_names, c, vt
+
+    def feed_text(self, c, text, vocab=None):
+        for t in (vocab or self.vocab).tok.encode(text, parse_special=True):
+            c.feed(t)
+
+    def allowed_set(self, c, vocab=None):
+        vocab = vocab or self.vocab
+        bits = c.mask()
+        self.assertIsNotNone(bits)                           # the mask is still live here
+        return {v for v in range(vocab.n) if C.Constraint.allowed(bits, v)}
+
+    def test_the_name_enum_lists_the_declared_names(self):
+        tool_names, c, vt = self.enum_setup(["read_file"])
+        self.assertEqual(tool_names, ["exec_command", "read_file"])
+        self.assertIsNotNone(c.tool_call)                    # the TagTokenizer writes the tag as one special token
+        c.feed(c.tool_call)                                  # the tag sits in the grammar under name_enum
+        self.assertIsNone(c.failed)                          # the tag alone no longer frees the turn (T3a)
+        self.assertTrue(c.await_name)
+        after_tag = self.allowed_set(c, vt)
+        # the mask has shrunk to the declared names' first bytes (e / r) plus the optional WS? run
+        self.assertEqual({vt.bytes_of(t) for t in after_tag},
+                         {b"e", b"r", b" ", b"\t", b"\r", b"\n"})
+        self.feed_text(c, "exec", vt)                        # mid-name: the mask forces the continuation byte of the longest name
+        self.assertIsNone(c.failed)
+        self.assertTrue(c.await_name)
+        self.assertEqual({vt.bytes_of(t) for t in self.allowed_set(c, vt)}, {b"_"})
+
+    def test_the_rest_after_the_name_stays_free(self):
+        """Once the enumerated name is behind the matcher, the separator frees the turn: the mask opens,
+        failed='tool call', and a call with no closing tag still finishes - the parser reads the body as
+        it always did.  (On a byte vocabulary REST can never be fully free - the invalid single bytes stay
+        masked forever - so the release fires at the separator, one token later than _all_free did.)"""
+        tool_names, c, vt = self.enum_setup(["read_file"])
+        self.assertIsNotNone(c.tool_call)
+        c.feed(c.tool_call)                                  # the tag in the grammar (name_enum keeps it armed)
+        self.assertIsNone(c.failed)                          # the tag alone does not free the turn (T3a)
+        self.assertTrue(c.await_name)                        # the name is masked next
+        self.feed_text(c, "exec_command\n", vt)              # the declared name + the separator the NAME rule requires
+        self.assertEqual(c.failed, "tool call")              # the separator freed the turn (byte vocab: REST never fully free)
+        self.assertFalse(c.await_name)
+        self.assertIsNone(c.mask())                          # free for the rest of the turn
+        self.feed_text(c, "\n<parameter=cmd>ls -la")         # the body, closing tags missing - all free
+        self.assertEqual(c.reply(), "MF cut=" + ",".join(map(str, vt.cut)))  # free for the rest of the turn (test_8 form): no 502 path
+
     def test_formats(self):
         self.assertIsNone(C.format_of({}))
         self.assertIsNone(C.format_of({"text": {"format": {"type": "text"}}}))
@@ -178,6 +244,48 @@ class Masks(unittest.TestCase):
                                       "output_config": {"format": {"type": "json_schema", "schema": SCHEMA}}}),
                          {"type": "json_object"})
         self.assertEqual(json.loads(self.replay('ok {"a": [1]}', rf={"type": "json_object"})[1]), {"a": [1]})
+
+    # --- T1 (spec item 1): a lark response_format goes through grammar() to the matcher unchanged ---
+    def test_lark_grammar_builds_and_masks(self):
+        rf = {"type": "lark", "grammar": 'start: "yes" | "no"'}
+        self.assertEqual(C.format_of({"response_format": rf}), rf)      # accepted unchanged (the same dict)
+        vt = C.Vocab(TagTokenizer(), self.stop)                         # the T3d fixture vocabulary
+        g = C.grammar(rf, False, vt)                                    # the lark text straight through
+        c = C.Constraint(vt, g, armed=True)
+        self.assertIsNone(c.failed)
+        reply = c.reply()
+        self.assertTrue(reply.startswith("MK "), reply[:24])            # masked from the first token
+        bits = base64.b64decode(reply[3:])
+        self.assertEqual({vt.bytes_of(t) for t in range(vt.n) if C.Constraint.allowed(bits, t)},
+                         {b"y", b"n"})                                  # only the grammar's first letters
+        self.feed_text(c, "yes", vt)                                    # the word consumes to the end
+        self.assertIsNone(c.failed)
+        c2, text = self.replay("sure: yes", rf=rf)                      # prose outside the grammar is dropped
+        self.assertEqual(text, "yes")
+        self.assertIsNone(c2.failed)
+        with self.assertRaises(ValueError):                             # grammar()'s own guard
+            C.grammar({"type": "lark"}, False, vt)                      # lark without a grammar string
+
+
+# ------------------------------------------------------------------------ the lark response_format (spec item 1)
+class LarkFormat(unittest.TestCase):
+    """format_of's lark acceptance: a well-formed {type: "lark", grammar: "..."} passes through unchanged;
+    a malformed lark is treated exactly like an unknown type (None).  Pure dict logic - runs without
+    llguidance."""
+
+    def test_lark_is_accepted_as_is(self):
+        rf = {"type": "lark", "grammar": 'start: "a"'}
+        self.assertEqual(C.format_of({"response_format": rf}), rf)
+
+    def test_bad_lark_matches_the_unknown_type(self):
+        for rf in ({"type": "lark"},                                  # no grammar at all
+                   {"type": "lark", "grammar": ""},                   # empty string
+                   {"type": "lark", "grammar": 5},                    # not a string
+                   {"type": "lark", "grammar": None},
+                   {"type": "lark", "grammar": ["start: \"a\""]},     # list, not string
+                   {"type": "no-such-format"}):                       # the existing unknown type
+            with self.subTest(rf=rf):
+                self.assertIsNone(C.format_of({"response_format": rf}))
 
 
 # ------------------------------------------------------------------------------------------------ over HTTP
@@ -303,6 +411,20 @@ class MockUnderMask(Http):
         self.assertGreater(len(engine.mask_log), 1)              # many windows, not one lucky lookahead
         self.assertFalse(any(rep.startswith("MKN") for rep in engine.mask_log), engine.mask_log[:4])
         self.assertTrue(all(rep.startswith("MK ") for rep in engine.mask_log if rep.startswith(("MK ", "MKN"))))
+
+    # --- T1 (spec item 1): a lark grammar llguidance cannot compile degrades to free decoding ---
+    def test_12_a_broken_lark_grammar_degrades_to_free_decoding(self):
+        """The _with_constraint fallback rides a broken lark the way T3b's ChatToolsWithJsonSchema run 3
+        rides a broken name-enum: the sampling carries no constraint and the script comes out verbatim
+        (free decoding - the 200 path, never a 502).  Exercised at the Service level (the test_10 way):
+        the HTTP route end-to-end needs serve/structured.py prepare_format to accept the lark type,
+        whose allowlist 400s every non-JSON type today - outside this card's edit scope (see the task
+        comment)."""
+        sampling = self.svc._with_constraint(
+            {"response_format": {"type": "lark", "grammar": "start: [[["}}, None, False)
+        self.assertNotIn(C.KEY, sampling)                              # the constraint was given up
+        emitted = list(self.engine.generate(self.tok.encode("hi"), 200, sampling, threading.Event()))
+        self.assertEqual(self.tok.decode(emitted), 'Sure! {"n": "7"} done' + IM_END)  # free, verbatim
 
 
 class MTPWindowMock(MockEngine):
@@ -568,6 +690,406 @@ class FakeEngineBatch(unittest.TestCase):
         self.assertEqual(code, 200, r)
         self.assertEqual(json.loads(r["choices"][0]["message"]["content"]), {"n": 4})
         self.assertIn("MF", self.log.read_text().split(), self.log.read_text())
+
+# ----------------------------------------------------------------- the chat route with tools + a JSON format
+@need
+class ChatToolsWithJsonSchema(Http):
+    """T5 (plan §2 論点6): the chat route takes tools and a JSON format together while the masks are live;
+    the old 400 stays where they are not; a tool-call turn passes the validator untouched."""
+
+    def setUp(self):
+        engine = MockEngine(self.tok, 'Sure: {"n": 7}', max_context=16384)
+        engine.supports_mask = True
+        self.start(engine)
+        self._saved_enum = os.environ.get("STRATA_TOOL_NAME_ENUM")
+
+    def tearDown(self):
+        super().tearDown()
+        if self._saved_enum is None:
+            os.environ.pop("STRATA_TOOL_NAME_ENUM", None)
+        else:
+            os.environ["STRATA_TOOL_NAME_ENUM"] = self._saved_enum
+
+    def test_an_undeclared_name_degrades_to_free_decoding(self):
+        """T3b: with STRATA_TOOL_NAME_ENUM=1 a grammar problem (e.g. a name the regex cannot carry) must
+        degrade the request to free decoding - the answer still comes back, never a 502."""
+        os.environ["STRATA_TOOL_NAME_ENUM"] = "1"
+        code, r = self.chat_tools()
+        self.assertEqual(code, 200, r)                       # the fallback in _with_constraint: no 502
+        self.assertEqual(json.loads(r["choices"][0]["message"]["content"]), {"n": 7})
+
+    def chat_tools(self, **kw):
+        return self.chat(tools=TOOLS, **kw)
+
+    def test_tools_with_json_schema_is_not_400_when_the_mask_is_live(self):
+        code, r = self.chat_tools()
+        self.assertEqual(code, 200, r)                          # the old blanket 400 is gone under the mask
+        self.assertEqual(json.loads(r["choices"][0]["message"]["content"]), {"n": 7})
+        with urllib.request.urlopen(self.base + "/v1/status", timeout=10) as s:
+            self.assertTrue(json.loads(s.read())["structured_output"]["tools_with_json"])
+
+    def test_strata_mcp_without_the_mask_still_returns_400(self):
+        """The 400 stays for strata_mcp where the masks are not live (the directive cannot tell a call
+        turn from an answer); plain tools + a JSON format answer either way (#782, f1a8e86aa)."""
+        self.engine.supports_mask = False
+        code, r = self.chat_tools(strata_mcp=True)
+        self.assertEqual(code, 400, r)
+        self.assertIn("not supported", r["error"]["message"])
+
+    def test_a_tool_call_turn_passes_the_validator_untouched(self):
+        self.engine.scripts = [self.tok.encode(CALL, parse_special=True) + self.tok.encode(IM_END, parse_special=True),
+                               self.tok.encode('Done: {"n": 3}', parse_special=True)
+                               + self.tok.encode(IM_END, parse_special=True)]
+        self.engine.script, self.engine.turns = self.engine.scripts[0], 0
+        code, r = self.chat_tools()
+        self.assertEqual(code, 200, r)                          # the call is not validated against the schema
+        msg = r["choices"][0]["message"]
+        self.assertEqual(r["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual([c["function"]["name"] for c in msg["tool_calls"]], ["exec_command"])
+
+
+# ----------------------------------------------------------------- the bare tool call under the mask
+@need
+class ChatBareToolMask(Http):
+    """T6 (plan §2 論点4, STRATA_TOOL_MASK=1 opt-in): bare tool calls - no response_format - are constrained:
+    the tag can only arrive through the calls branch (the name sits behind the enum, the separator frees the
+    turn), prose stays possible and a prose turn ends at the EOS like an unconstrained one."""
+
+
+    def setUp(self):
+        engine = MockEngine(self.tok, 'I checked it directly: 7', max_context=16384)
+        engine.supports_mask = True
+        self.start(engine)
+        self._saved = {k: os.environ.get(k) for k in ("STRATA_TOOL_MASK", "STRATA_TOOL_NAME_ENUM")}
+
+    def tearDown(self):
+        super().tearDown()
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def chat_tools(self, **kw):
+        body = {"messages": [{"role": "user", "content": "run ls"}], "tools": TOOLS,
+                "reasoning_effort": "none", **kw}
+        return self.post("/v1/chat/completions", body)
+
+    def test_off_by_default(self):
+        code, r = self.chat_tools()
+        self.assertEqual(code, 200, r)
+        self.assertIsNone(self.engine.last_sampling_constraint)   # the sampling carried no constraint key
+
+    def test_prose_answer_turn_under_the_mask(self):
+        """A prose turn (no call) ends at the EOS under the bare-call mask: masked=0 for prose text."""
+        os.environ["STRATA_TOOL_MASK"] = "1"
+        code, r = self.chat_tools()
+        self.assertEqual(code, 200, r)
+        self.assertEqual(r["choices"][0]["message"]["content"], "I checked it directly: 7")
+
+    def test_a_bare_tool_call_is_masked_and_the_enum_ignored_without_the_flag(self):
+        """With STRATA_TOOL_MASK=1 alone (no STRATA_TOOL_NAME_ENUM), the tag feeds the free-REST branch."""
+        os.environ["STRATA_TOOL_MASK"] = "1"
+        self.engine.scripts = [self.tok.encode(CALL, parse_special=True) + self.tok.encode(IM_END, parse_special=True)]
+        self.engine.script, self.engine.turns = self.engine.scripts[0], 0
+        code, r = self.chat_tools()
+        self.assertEqual(code, 200, r)
+        msg = r["choices"][0]["message"]
+        self.assertEqual(r["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual([c["function"]["name"] for c in msg["tool_calls"]], ["exec_command"])
+
+    def test_the_enum_with_the_bare_mask_ends_at_the_separator(self):
+        """STRATA_TOOL_MASK=1 + STRATA_TOOL_NAME_ENUM=1: the tag feeds the enum, the separator frees the
+        turn (案1), and the call passes untouched - measured: finish_reason tool_calls, 200."""
+        os.environ["STRATA_TOOL_MASK"] = "1"
+        os.environ["STRATA_TOOL_NAME_ENUM"] = "1"
+        self.engine.scripts = [self.tok.encode(CALL, parse_special=True) + self.tok.encode(IM_END, parse_special=True)]
+        self.engine.script, self.engine.turns = self.engine.scripts[0], 0
+        code, r = self.chat_tools()
+        self.assertEqual(code, 200, r)
+        msg = r["choices"][0]["message"]
+        self.assertEqual(r["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual([c["function"]["name"] for c in msg["tool_calls"]], ["exec_command"])
+
+    # --- the Responses route: bare tools, no text.format - the same shared generation loop
+    def test_responses_bare_tool_call_under_the_mask(self):
+        os.environ["STRATA_TOOL_MASK"] = "1"
+        self.engine.scripts = [self.tok.encode(CALL, parse_special=True) + self.tok.encode(IM_END, parse_special=True)]
+        self.engine.script, self.engine.turns = self.engine.scripts[0], 0
+        body = {"model": "x", "input": [{"role": "user", "content": [{"type": "text", "text": "run ls"}]}],
+                "tools": [{"type": "function", "name": "exec_command", "description": "Runs a command.",
+                           "parameters": TOOLS[0]["parameters"]}],
+                "stream": False}
+        code, r = self.post("/v1/responses", body)
+        self.assertEqual(code, 200, r)
+        out = r.get("output") or []
+        calls = [c for c in out if c.get("type") == "function_call"]
+        self.assertEqual([c["name"] for c in calls], ["exec_command"])
+
+    # --- the Anthropic route: bare tools, no format - the sampling carries no response_format either
+    def test_anthropic_bare_tool_call_under_the_mask(self):
+        os.environ["STRATA_TOOL_MASK"] = "1"
+        self.engine.scripts = [self.tok.encode(CALL, parse_special=True) + self.tok.encode(IM_END, parse_special=True)]
+        self.engine.script, self.engine.turns = self.engine.scripts[0], 0
+        body = {"model": "x", "max_tokens": 512, "stream": False,
+                "tools": [{"name": "exec_command", "description": "Runs a command.",
+                           "input_schema": TOOLS[0]["parameters"]}],
+                "messages": [{"role": "user", "content": "run ls"}]}
+        code, r = self.post("/v1/messages", body)
+        self.assertEqual(code, 200, r)
+        blocks = [b for b in (r.get("content") or []) if isinstance(b, dict) and b.get("type") == "tool_use"]
+        self.assertEqual([b["name"] for b in blocks], ["exec_command"])
+
+
+# --------------------------------------------------------- custom tool grammars (spec item 2, cards T2a / T2c)
+class _CallEndTagTokenizer(TagTokenizer):
+    """The production pack's shape this design assumes: the call closer is ONE type-4 special token,
+    like the call opener (T3d).  The plain fixture omits it - probe7 measured the single lookup as
+    None - so the release path needs its own fixture (notes/T2d-impl.md)."""
+    SPECIALS = TagTokenizer.SPECIALS + [FE.CALL_END]
+
+
+@need
+class CustomToolGrammars(unittest.TestCase):
+    """T2d: the custom_calls route the parents wired - responses.request_tools records the grammar
+    entries under CUSTOM_CALLS_KEY (T2c) and constrain.grammar()'s custom_calls branch builds the
+    probe7 call grammar (T2a).  The server.py route that consumes the key is NOT wired yet (it sits
+    outside every card's edit scope), so `_route` below composes the two sides the way the T4 route
+    will, and the degradation test pins the never-a-502 contract the route must keep.
+
+    Payload safety (the gateway cuts text at the tag-closer character): no tag string is written as
+    a literal here - every tag is assembled from serve.frontend's own constants plus chr(62)."""
+
+    GT = chr(62)                                       # the tag closer, built, never typed
+
+    def setUp(self):
+        self.tok = TagTokenizer()                      # <tool_call> is ONE special token (T3d)
+        self.stop = set(self.tok.encode(IM_END, parse_special=True))   # the real server's stop set
+        self.vocab = C.Vocab(self.tok, self.stop)
+
+    def _entries(self, name, definition):
+        return [{"name": name, "definition": definition}]
+
+    def _constraint(self, entries):
+        g = C.grammar({"type": "custom_calls", "entries": entries}, False, self.vocab)
+        return C.Constraint(self.vocab, g, armed=True, custom_calls=True)
+
+    def _call(self, name, value):
+        """The full call text, assembled: CALL_START nl FUNC_START name GT nl PARAM_START input GT nl
+        value nl PARAM_END nl FUNC_END nl CALL_END (the probe7 shape)."""
+        gt, nl = self.GT, "\n"
+        return (FE.CALL_START + nl + FE.FUNC_START + name + gt + nl
+                + FE.PARAM_START + "input" + gt + nl + value + nl + FE.PARAM_END + nl
+                + FE.FUNC_END + nl + FE.CALL_END)
+
+    def _feed(self, c, text):
+        for t in self.tok.encode(text, parse_special=True):
+            c.feed(t)
+
+    def _consumes(self, gtext, text):
+        """The probe7 raw() check: feed the whole text into a fresh matcher; return (ok, report)."""
+        g = C._llg.LLMatcher.grammar_from_lark(gtext)
+        m = C._llg.LLMatcher(self.vocab.lltok, g, log_level=0)
+        self.assertFalse(m.is_error(), m.get_error())
+        for i, t in enumerate(self.tok.encode(text, parse_special=True)):
+            if not m.consume_token(t):
+                return False, f"stopped at token #{i} {self.tok.decode([t])!r}"
+        return True, "full consume"
+
+    def _route(self, req):
+        """How the T4 route consumes the T2c key (the probe7 / T2a contract): the entries go to
+        grammar() directly - NOT through format_of, which returns None for this type - and the
+        Constraint is built with custom_calls=True.  A build failure returns None: the request keeps
+        its no-constraint shape and decodes free (the server._with_constraint except-shape), never a
+        502."""
+        entries = req.get(R.CUSTOM_CALLS_KEY)
+        if not entries:
+            return None
+        try:
+            g = C.grammar({"type": "custom_calls", "entries": entries}, False, self.vocab)
+            return C.Constraint(self.vocab, g, armed=True, custom_calls=True)
+        except Exception:
+            return None
+
+    # --- 1: the grammar builds from a minimal one-tool entry list and masks from the first token ---
+    def test_custom_calls_grammar_builds_and_masks(self):
+        c = self._constraint(self._entries("patch", "[a-z]+=[0-9]+"))
+        self.assertIsNone(c.failed)                                # armed and live from the start
+        reply = c.reply()
+        self.assertTrue(reply.startswith("MK "), reply[:24])       # masked from the first token
+        bits = base64.b64decode(reply[3:])
+        allowed = {v for v in range(self.vocab.n) if C.Constraint.allowed(bits, v)}
+        self.assertIn(c.tool_call, allowed)                        # the call opens through the tag token
+        lt = [t for t in range(self.vocab.n) if self.vocab.bytes_of(t) == b"<"]
+        self.assertTrue(lt and lt[0] not in allowed)               # PROSE cannot start with the tag opener
+        y = [t for t in range(self.vocab.n) if self.vocab.bytes_of(t) == b"y"]
+        self.assertTrue(y and y[0] in allowed)                     # a prose first byte is free
+
+    # --- 2: the closed call frees the turn on this fixture (measured 2026-10-28, notes/T2d-impl.md):
+    # the fixture tokenizer holds no single token for the call closer, so the turn frees through the
+    # calls rule's trailing REST - the mask stays live but every valid-UTF-8 token is allowed (the
+    # invalid single bytes stay masked forever, the T3a REST finding), never refusing the call ---
+    def test_closed_call_ends_free_and_reply_is_all_permission(self):
+        c = self._constraint(self._entries("patch", "[a-z]+=[0-9]+"))
+        self.assertIsNone(c.call_end)                  # the fixture has no single call-closer token
+        self._feed(c, self._call("patch", "x=1"))
+        self.assertIsNone(c.failed)                    # the call consumed cleanly to the end
+        bits = c.mask()
+        self.assertIsNotNone(bits)                     # the mask stays live through REST
+        allowed = {v for v in range(self.vocab.n) if C.Constraint.allowed(bits, v)}
+        self.assertTrue(all(v not in allowed for v in range(0x80, 0xC0)))   # invalid single bytes stay masked
+        y = [t for t in range(self.vocab.n) if self.vocab.bytes_of(t) == b"y"]
+        self.assertTrue(y and y[0] in allowed)         # every valid token stays free
+        self.assertTrue(c.reply().startswith("MK "), c.reply()[:8])
+
+    # --- 2b: a pack whose tokenizer holds the call closer as ONE type-4 token - T3 moved the
+    # envelope tokens to vocab.literal, so the grammar consumes the closing special token through
+    # the `<[id]>` reference and the release branch fires (the T2a-era marker-byte refusal of the
+    # plain-text closer literal is fixed; notes/T3-impl.md) ---
+    def test_a_single_call_end_pack_releases_at_the_close(self):
+        tok = _CallEndTagTokenizer()
+        vocab = C.Vocab(tok, set(tok.encode(IM_END, parse_special=True)))
+        g = C.grammar({"type": "custom_calls", "entries": self._entries("patch", "[a-z]+=[0-9]+")}, False, vocab)
+        c = C.Constraint(vocab, g, armed=True, custom_calls=True)
+        self.assertIsNotNone(c.call_end)               # the release token exists on this vocabulary
+        for t in tok.encode(self._call("patch", "x=1"), parse_special=True):
+            c.feed(t)                                   # the VARIANT tokenizer: the closer is ONE token
+        self.assertEqual(c.failed, "tool call")        # released exactly at the closing token (T2a)
+        self.assertIsNone(c.mask())                    # free from there on
+        self.assertTrue(c.reply().startswith("MF"), c.reply()[:16])
+
+    def test_prose_turn_never_releases_early(self):
+        c = self._constraint(self._entries("patch", "[a-z]+=[0-9]+"))
+        self._feed(c, "just prose, nothing more.")
+        self.assertIsNone(c.failed)                    # a prose turn keeps the mask live to the end
+        self.assertIsNotNone(c.mask())
+
+    # --- 3: prefix pair - the shorter name is excluded, the longer one passes ---
+    def test_prefix_pair_keeps_the_longer_name(self):
+        entries = [{"name": "exec_command", "definition": "ls"}, {"name": "exec", "definition": "ps"}]
+        gtext, kept = C._custom_calls_grammar(entries, self.vocab)
+        self.assertEqual(kept, ["exec_command"])       # the shorter prefix name is dropped
+        ok_long, rep = self._consumes(gtext, self._call("exec_command", "ls"))
+        self.assertTrue(ok_long, rep)                  # the longer name consumes to the end
+        ok_short, _ = self._consumes(gtext, self._call("exec", "ps"))
+        self.assertFalse(ok_short)                     # the shorter name is not in the grammar
+
+
+
+    # --- 4: the value lexeme consumes exactly what the custom grammar declares: one lexeme ending at
+    # the parameter closer; a definition that allows newlines takes a multi-line value in one lexeme,
+    # and one that forbids them stops (probe7's measured case) ---
+    def test_the_value_lexeme_consumes_what_the_definition_declares(self):
+        gtext, _ = C._custom_calls_grammar(self._entries("patch", "[a-z]+=[0-9]+"), self.vocab)
+        ok, rep = self._consumes(gtext, self._call("patch", "x=1"))
+        self.assertTrue(ok, rep)                       # a one-line value consumes to the end
+        ok2, _ = self._consumes(gtext, self._call("patch", "x=1\ny=2"))
+        self.assertFalse(ok2)                          # the definition forbids the newline: probe7's stop
+        nl = chr(10)
+        wide, _ = C._custom_calls_grammar(self._entries("patch", "[a-z0-9" + nl + "=]+"), self.vocab)
+        ok3, rep3 = self._consumes(wide, self._call("patch", "a" + nl + "b" + nl + "c"))
+        self.assertTrue(ok3, rep3)                     # a newline-allowing definition: multi-line in one lexeme
+
+    # --- 5: an entry without a usable (string) definition is dropped; with no usable entry left the
+    # grammar raises and the route composition returns None - the request keeps its old shape ---
+    def test_an_entry_without_a_string_definition_is_dropped(self):
+        with self.assertRaises(ValueError):
+            C.grammar({"type": "custom_calls", "entries": [{"name": "patch"}]}, False, self.vocab)
+        with self.assertRaises(ValueError):
+            C.grammar({"type": "custom_calls", "entries": [{"name": "patch", "definition": 7}]}, False, self.vocab)
+        self.assertIsNone(self._route({R.CUSTOM_CALLS_KEY: [{"name": "patch"}]}))
+
+    # --- 6: a definition llguidance cannot compile degrades to free decoding - the route composition
+    # catches the build error and hands back None (never a 502; the request decodes free) ---
+    def test_a_broken_definition_degrades_to_free_decoding(self):
+        self.assertIsNone(self._route({R.CUSTOM_CALLS_KEY: [{"name": "patch", "definition": "start: [["}]}))
+
+
+
+# ---------------------------------------------------------------- T3: the conditional body binding
+@need
+class BodyBinding(unittest.TestCase):
+    """T3 (spec item 3): the call body binds only when the tokenizer holds the call opener as ONE
+    type-4 token (the T3d lesson - a tokenizer that cannot produce the opener as written cannot be
+    bound past it); otherwise the name enumeration stays and the body stays the free REST.  The
+    envelope tokens ride vocab.literal, so the bound grammar matches both pack shapes (the T2a-era
+    marker-byte refusal of the plain-text closer is gone).  Measured decisions: notes/T3-impl.md."""
+
+    GT = chr(62)                                       # the tag closer, built, never typed
+
+    def setUp(self):
+        self.tok = TagTokenizer()                      # the opener IS one special token (T3d)
+        self.stop = set(self.tok.encode(IM_END, parse_special=True))
+        self.vocab = C.Vocab(self.tok, self.stop)
+
+    def _g(self, defn, vocab=None, name="patch"):
+        v = vocab or self.vocab
+        return C.grammar({"type": "custom_calls", "entries": [{"name": name, "definition": defn}]}, False, v)
+
+    def _call(self, value):
+        gt, nl = self.GT, "\n"
+        return (FE.CALL_START + nl + FE.FUNC_START + "patch" + gt + nl
+                + FE.PARAM_START + "input" + gt + nl + value + nl + FE.PARAM_END + nl
+                + FE.FUNC_END + nl + FE.CALL_END)
+
+    def _consumes(self, vocab, gtext, text, tok=None):
+        tok = tok or self.tok
+        g = C._llg.LLMatcher.grammar_from_lark(gtext)
+        m = C._llg.LLMatcher(vocab.lltok, g, log_level=0)
+        self.assertFalse(m.is_error(), m.get_error())
+        for i, t in enumerate(tok.encode(text, parse_special=True)):
+            if not m.consume_token(t):
+                return False, "stopped at #" + str(i)
+        return True, "full consume"
+
+    # --- 1: an opener-single vocabulary binds the body: one-line AND multi-line values FULL CONSUME ---
+    def test_bound_body_consumes_the_values_the_definition_declares(self):
+        g = self._g("[a-z]+=[0-9]+")
+        self.assertIn("/[a-z]+=[0-9]+", g)             # the definition rides the value lexeme (bound)
+        ok, rep = self._consumes(self.vocab, g, self._call("x=1"))
+        self.assertTrue(ok, rep)                       # a one-line value consumes to the end
+        nl = chr(10)
+        wide = self._g("[a-z0-9" + nl + "=]+")
+        self.assertIn("/[a-z0-9\\n=]+", wide)          # the real newline became the regex escape
+        ok2, rep2 = self._consumes(self.vocab, wide, self._call("a" + nl + "b" + nl + "c"))
+        self.assertTrue(ok2, rep2)                     # a multi-line value consumes in one lexeme
+
+    # --- 2: a vocabulary without the opener as ONE token falls back: names only, the body is the
+    # free REST - even a definition-violating value consumes (the bound shape would refuse it) ---
+    def test_an_openerless_vocabulary_falls_back_to_the_free_body(self):
+        tok = ByteTokenizer()                          # no specials for the opener: TOOL_CALL not single
+        vocab = C.Vocab(tok, set(tok.encode(IM_END, parse_special=True)))
+        self.assertIsNone(vocab.single(FE.CALL_START))
+        g = self._g("[a-z]+=[0-9]+", vocab=vocab)
+        self.assertNotIn("/[a-z]+=[0-9]+", g)          # no value lexeme: the body is unbound
+        gt = self.GT
+        call = (FE.CALL_START + "\n" + FE.FUNC_START + "patch" + gt + "\n"
+                + FE.PARAM_START + "input" + gt + "\n" + "1=x" + "\n" + FE.PARAM_END + "\n"
+                + FE.FUNC_END + "\n" + FE.CALL_END)
+        ok, rep = self._consumes(vocab, g, call, tok=tok)
+        self.assertTrue(ok, rep)                       # the violating value consumes: the REST is free
+
+    # --- 3: a structured (non-string) definition drops the tool - R9 measured: only usable entries
+    # reach the grammar, the rest is left to the free path after the turn's validation ---
+    def test_a_structured_definition_drops_the_tool(self):
+        entries = [{"name": "patch", "definition": "[a-z]+=[0-9]+"},
+                   {"name": "obj_tool", "definition": {"type": "object", "properties": {}}}]
+        g = C.grammar({"type": "custom_calls", "entries": entries}, False, self.vocab)
+        self.assertIn('"patch"', g)                    # the usable entry is bound
+        self.assertNotIn("obj_tool", g)                # the structured-definition tool is dropped (R9)
+
+    # --- 4: the answer branch stays the probe P5 shape: prose may start with anything but the
+    # tag-opener byte, and the call opens through its own special token ---
+    def test_prose_starts_free_except_the_tag_opener_byte(self):
+        c = C.Constraint(self.vocab, self._g("[a-z]+=[0-9]+"), armed=True, custom_calls=True)
+        reply = c.reply()
+        self.assertTrue(reply.startswith("MK "), reply[:24])
+        bits = base64.b64decode(reply[3:])
+        allowed = {v for v in range(self.vocab.n) if C.Constraint.allowed(bits, v)}
+        lt = [t for t in range(self.vocab.n) if self.vocab.bytes_of(t) == b"<"]
+        self.assertTrue(lt and lt[0] not in allowed)   # the tag opener cannot start the turn
+        y = [t for t in range(self.vocab.n) if self.vocab.bytes_of(t) == b"y"]
+        self.assertTrue(y and y[0] in allowed)         # prose starts free
 
 
 if __name__ == "__main__":

@@ -26,7 +26,12 @@ The validation also stays ON with the mask: it is the check that the mask and th
 from __future__ import annotations
 import base64
 import json
+import re
 import threading
+
+# the custom_calls grammar (T2a) assembles its special tokens from the frontend constants, never from
+# text literals; frontend imports nothing from serve, so this top-level import cannot cycle.
+from serve.frontend import CALL_END, FUNC_END, FUNC_START, PARAM_END, PARAM_START
 
 try:
     import llguidance as _llg
@@ -139,9 +144,13 @@ class Vocab:
 
 # ------------------------------------------------------------------------------------------------ the grammar
 def format_of(sampling: dict):
-    """The request's JSON format from its sampling dict (the request itself): chat's response_format, the
+    """The request's JSON (or lark) format from its sampling dict (the request itself): chat's response_format, the
     Responses API's text.format, or the Anthropic route's output_config.format.  None: plain text (nothing to
-    constrain)."""
+    constrain).
+    A lark response_format ({type: "lark", grammar: "<lark text>"}) passes through unchanged: llguidance
+    reads lark natively, so the grammar string is the whole constraint (a GBNF client converts first with
+    grammar_from("gbnf", ...) and sends the result).  A lark without a non-empty string grammar is not a
+    format - the same treatment as an unknown type (None)."""
     rf = sampling.get("response_format")
     if rf is None and isinstance(sampling.get("text"), dict):
         fmt = sampling["text"].get("format")
@@ -156,19 +165,141 @@ def format_of(sampling: dict):
         fmt = sampling["output_config"].get("format")
         if isinstance(fmt, dict) and fmt.get("type") == "json_schema":
             rf = {"type": "json_schema", "json_schema": {"name": "output", "schema": fmt.get("schema")}}
-    if not isinstance(rf, dict) or rf.get("type") not in ("json_object", "json_schema"):
+    if not isinstance(rf, dict):
+        return None
+    if rf.get("type") == "lark":                     # the user's own grammar rides through (80f762180)
+        return rf if isinstance(rf.get("grammar"), str) and rf["grammar"] else None
+    if rf.get("type") not in ("json_object", "json_schema"):
         return None
     return rf
 
 
-def grammar(rf: dict, with_tools: bool, vocab: Vocab) -> str:
-    """The Lark grammar: optional whitespace, then the schema's JSON - or, with tools, a tool call."""
+_NAME_SAFE = re.compile(r"[A-Za-z0-9_-]+")    # a tool name safe to put in a grammar regex literal
+
+
+def safe_tool_names(tools) -> list[str]:
+    """The declared tool names a grammar can enumerate: the request's tools array (template form {name, ...} or
+    OpenAI form {type: function, function: {name, ...}} - the same array the route built from its own
+    template_tools()/openai_tools() call), filtered to [A-Za-z0-9_-]+.  A name outside that set is left out and
+    falls back to the free REST branch (a grammar regex literal must not carry stray regex syntax)."""
+    out = []
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        name = t.get("name")
+        if name is None and isinstance(t.get("function"), dict):
+            name = t["function"].get("name")
+        if isinstance(name, str) and _NAME_SAFE.fullmatch(name) and name not in out:
+            out.append(name)
+    return out
+
+
+# custom tool grammars: the measured shape of notes/probes/t2_probe7.py (extracted, not retyped).
+# The name choice excludes prefix pairs longest-first; each call is the name literal, the open tag,
+# the input parameter and one value lexeme that ends at the parameter close tag, then the function
+# and call close tags.  No look-ahead, no WS branch inside the calls branch (W5 panic).
+
+
+# T3 (spec item 3): the body binds only when the tokenizer holds the call opener as ONE
+# token (checked per vocabulary, notes/T3-impl.md); the envelope tokens ride vocab.literal
+# so both pack shapes match.
+
+def _def_esc(d):
+    return d.replace("\\", "\\\\").replace("/", "\\/").replace("\n", "\\n")
+
+
+def _value_lex(d):
+    return "/" + _def_esc(d) + "\\n" + PARAM_END.replace("/", "\\/") + "/"
+
+
+def _custom_calls_grammar(entries, vocab, body_bound=True):
+    names = [e["name"] for e in entries]
+    kept = []
+    for n in sorted(set(names), key=lambda n: (-len(n), n)):
+        if not any(k != n and k.startswith(n) for k in kept):
+            kept.append(n)
+    rules, choice = [], []
+    for i, e in enumerate(entries):
+        if e["name"] not in kept:
+            continue
+        if body_bound:          # T3 (spec item 3 + the T3d lesson): the envelope tokens ride
+                                # vocab.literal, so the grammar matches a pack that holds them as
+                                # ONE type-4 token and one that writes them as text - the measured
+                                # marker-byte refusal at the close was the plain-text closer literal
+            rules.append(f't{i}: "{e["name"]}" ">" "\\n" '
+                         f'{vocab.literal(PARAM_START)} "input" ">" "\\n" '
+                         f'{_value_lex(e["definition"])} "\\n" {vocab.literal(FUNC_END)} "\\n" '
+                         f'{vocab.literal(CALL_END)}')
+        else:                   # the T3d fallback: a vocabulary without the opener as ONE token gets
+                                # the name enumeration only - the body stays the free REST (spec item 3)
+            rules.append(f't{i}: "{e["name"]}" ">"')
+        choice.append(f"t{i}")
+    lines = ["start: WS? answer", "WS: /[ \\t\\r\\n]+/", "answer: calls | PROSE",
+             "PROSE: /[^<][\\s\\S]*/", "REST: /[\\s\\S]*/",
+             f'calls: {vocab.literal(TOOL_CALL)} "\\n" {vocab.literal(FUNC_START)} ( ' + " | ".join(choice) + " ) REST"] + rules
+    return "\n".join(lines) + "\n", kept
+
+
+def grammar(rf: dict | None, with_tools: bool, vocab: Vocab, tool_names=None) -> str:
+    """The Lark grammar: optional whitespace, then the schema's JSON - or, with tools, a tool call.
+    With no format but tools and STRATA_TOOL_MASK=1 (the bare-call grammar), the choice is the call or
+    PROSE: prose cannot START with '<' (a tag or '<tool_call' text must go through the calls branch, where
+    the name sits behind the enum) but a '<' later in the text stays free (measured: masked=0, EOS ok).
+    `tool_names` (opt-in, T3a): when a non-empty list is given, the call's name sits behind a literal
+    single-choice regex (only these names, with a maximal-munch lookahead) instead of being free; the body
+    after the name stays the free REST, as always (the server's tool-call parser reads it, v3 lesson)."""
+    if rf is None:                                   # the bare-call grammar (STRATA_TOOL_MASK=1)
+        if not with_tools:
+            raise ValueError("the bare-call grammar needs tools")
+        names = [n for n in (tool_names or []) if _NAME_SAFE.fullmatch(n)]
+        lines = ["start: WS? answer",
+                 "WS: /[ \\t\\r\\n]+/",
+                 "answer: calls | PROSE",
+                 "PROSE: /[^<][\\s\\S]*/"]
+        if names:
+            alt = "|".join(sorted(names, key=lambda n: (-len(n), n)))
+            lines += [f'calls: {vocab.literal(TOOL_CALL)} WS? NAME REST',
+                      f"NAME: /(?:{alt})[\\s<]/",
+                      "REST: /[\\s\\S]*/"]
+        else:
+            lines += [f"calls: {vocab.literal(TOOL_CALL)} REST",
+                      "REST: /[\\s\\S]*/"]
+        return _llg.LLMatcher.grammar_from_lark("\n".join(lines) + "\n")
+    if rf["type"] == "lark":
+        # the user's own lark grammar (format_of's passthrough): llguidance reads lark natively, so the
+        # text goes to the matcher as it stands - no JSON branch, no calls branch (the grammar itself
+        # decides what the turn may be).  A grammar llguidance cannot compile leaves Constraint() with
+        # m.is_error() -> the caller's _with_constraint catches it and drops the mask (free decoding,
+        # never a 502), the same fallback as an uncompilable schema.
+        g = rf.get("grammar")
+        if not isinstance(g, str) or not g:
+            raise ValueError("lark without a grammar string")
+        return _llg.LLMatcher.grammar_from_lark(g)
+    if rf["type"] == "custom_calls":
+        # T2a: custom tool grammars (the spec item 2).  The route passes the entries it built from the
+        # request's custom tools ({name, definition}, definition a grammar text the value lexeme embeds);
+        # the answer is the probe7 calls shape or PROSE.  The caller pairs this grammar with
+        # Constraint(custom_calls=True): the mask stays live through the whole call (no tag or separator
+        # release) and the closing call-end token frees the turn.  An empty or all-unsafe entry list
+        # raises: the caller's existing handler drops the mask (free decoding, never a 502).
+        entries = rf.get("entries")
+        kept = [e for e in (entries or [])
+                if isinstance(e, dict) and isinstance(e.get("name"), str)
+                and _NAME_SAFE.fullmatch(e["name"]) and isinstance(e.get("definition"), str)]
+        if not kept:
+            raise ValueError("custom_calls without a usable entry")
+        # T3 (spec item 3, the T3d lesson): the body binds only when the tokenizer holds the
+        # call opener as ONE type-4 token; else the name enumeration stays and the body stays
+        # the free REST
+        body = vocab.single(TOOL_CALL) is not None
+        return _llg.LLMatcher.grammar_from_lark(_custom_calls_grammar(kept, vocab, body)[0])
     if rf["type"] == "json_object":
         schema = {"type": "object"}
     else:
         schema = (rf.get("json_schema") or {}).get("schema")
         if not isinstance(schema, dict):
             raise ValueError("json_schema without a schema object")
+    names = [n for n in (tool_names or []) if _NAME_SAFE.fullmatch(n)]
     lines = ["start: WS? answer",
              "WS: /[ \\t\\r\\n]+/",
              "answer: json" + (" | calls" if with_tools else ""),
@@ -177,8 +308,22 @@ def grammar(rf: dict, with_tools: bool, vocab: Vocab) -> str:
         # the call itself is not constrained here: the server's tool-call parser reads it as it always did.
         # Anything may follow the opening tag - a tokenizer that writes <tool_call> as plain text (no special
         # token, so feed() cannot free the turn) must still be able to finish the call.
-        lines += [f"calls: {vocab.literal(TOOL_CALL)} REST",
-                  "REST: /[\\s\\S]*/"]
+        if names:
+            # opt-in (T3a/T3d): the declared names are a literal single choice right after the tag (an undecided
+            # whitespace run may sit between them); everything past the name stays REST.
+            # T3d: llguidance 1.9.1 rejects look-around in a regex literal, so the maximal-munch lookahead
+            # (?![\w-]) is replaced by a mandatory delimiter class [\s<] after the alternation (measured in
+            # scratch/t3v_corr.py: with a prefix pair like exec/exec_command the grammar stays on the longer
+            # branch after 'exec', pinning the longest name).  Longest-first ordering keeps that pinning for
+            # llguidance's prioritized alternation.  Names are pre-filtered to [A-Za-z0-9_-]+ by _NAME_SAFE,
+            # so no regex metacharacter can enter the literal (no re.escape needed).
+            alt = "|".join(sorted(names, key=lambda n: (-len(n), n)))
+            lines += [f'calls: {vocab.literal(TOOL_CALL)} WS? NAME REST',
+                      f"NAME: /(?:{alt})[\\s<]/",
+                      "REST: /[\\s\\S]*/"]
+        else:
+            lines += [f"calls: {vocab.literal(TOOL_CALL)} REST",
+                      "REST: /[\\s\\S]*/"]
     return _llg.LLMatcher.grammar_from_lark("\n".join(lines) + "\n")
 
 
@@ -244,7 +389,14 @@ def masks_for_window(m, drafts, cut_ids):
 # ------------------------------------------------------------------------------------------------ one turn
 class Constraint:
     """One generation pass of one request: the matcher, and whether the answer (the constrained part) has started."""
-    def __init__(self, vocab: Vocab, grammar_text: str, armed: bool):
+    def __init__(self, vocab: Vocab, grammar_text: str, armed: bool, name_enum: bool = False,
+                 custom_calls: bool = False):
+        # T2a (custom_calls): the mask stays live through the whole call; the closing call-end token
+        # frees the turn.  call_end is None when the tokenizer has no single token for it (then the
+        # release rides on the consume-refusal path only, the probe7 finding).
+        self.custom_calls = bool(custom_calls)
+        self.call_end = vocab.single(CALL_END)
+
         self.vocab, self.armed = vocab, armed
         self.m = _llg.LLMatcher(vocab.lltok, grammar_text, log_level=0)
         if self.m.is_error():
@@ -253,6 +405,12 @@ class Constraint:
         self.failed = None                  # why the mask was given up (the validation after the turn then decides)
         self.masked = 0                     # tokens decoded under a mask (diagnostics, tests)
         self.tool_call = vocab.single(TOOL_CALL) # its id, when the model has one token for it
+        # T3a (opt-in): with an enumerated call the release waits for the name - the tag alone no longer frees
+        # the turn; the grammar masks the name's bytes, and a refused consume lands on the existing failed
+        # downgrade below (a refused consume is a permanent matcher error, rollback cannot undo it - measured).
+        self.name_enum = bool(name_enum)
+        self.await_name = False             # the tag was fed under name_enum: the next tokens are the name
+        self.name_len = 0                   # name-enum: non-separator tokens consumed since the tag
 
     # --- the engine's question
     def active(self) -> bool:
@@ -293,13 +451,35 @@ class Constraint:
         """A token the engine emitted (in order)."""
         if self.failed is not None:
             return
+        if self.custom_calls:
+            # T2a (probe7 measured): no tag / separator release - the mask stays live through the whole
+            # call; the closing CALL_END frees the turn, a refused consume lands on the existing
+            # downgrade (failed set, reply -> MF, the validation after the turn decides).
+            if not self.armed:
+                self.tail = (self.tail + self.vocab.bytes_of(t))[-64:]
+                if self.tail.endswith(THINK_END):
+                    self.armed = True
+                return
+            if not self.m.consume_token(t):
+                self.failed = "outside grammar"
+                note_once("constrained decoding: gave the mask up in a custom_calls turn (token outside "
+                          "the grammar); the turn is validated after")
+                return
+            if t == self.tool_call:
+                self.await_name = True
+            elif self.await_name and self.call_end is not None and t == self.call_end:
+                self.await_name = False
+                self.armed = False
+                self.failed = "tool call"
+            return
         if not self.armed:
             self.tail = (self.tail + self.vocab.bytes_of(t))[-64:]
             if self.tail.endswith(THINK_END):
                 self.armed = True
             return
-        # --- a tool call: the turn is free from here ---
-        if self.tool_call is not None and t == self.tool_call:
+        # --- a tool call: the turn is free from here (unless the call's names are enumerated, T3a: the
+        #     release waits for the name, the grammar masks its bytes, a rule-breaker lands on failed below)
+        if self.tool_call is not None and t == self.tool_call and not self.name_enum:
             self.armed = False                  # a tool call: the turn is free from here (not validated)
             self.failed = "tool call"           # mask() -> None, reply() -> "MF" for the rest of the turn
             return
@@ -307,6 +487,42 @@ class Constraint:
             self.failed = self.m.get_error() or f"token {t} is outside the grammar"
             why = (self.failed.strip().splitlines() or ["?"])[0][:160]
             note_once(f"constrained decoding: gave the mask up in a turn ({why}); the turn is validated after")
+            return
+        if self.name_enum and self.tool_call is not None and t == self.tool_call:
+            self.await_name = True          # the tag sat in the grammar and is consumed: the name is next
+        if self.await_name:
+            # the separator after the enumerated name frees the turn (_all_free() can never fire on a byte
+            # vocabulary: REST compiles to the valid-UTF-8 character set and the invalid single bytes stay
+            # masked forever - measured 2026-10-26, 82/263 tokens, so the release below never reached):
+            text = self.vocab.tok.decode([t])
+            if text and all(ch in " \t\r\n<" for ch in text) and self.name_len > 0:
+                self.await_name = False
+                self.armed = False
+                self.failed = "tool call"
+                return
+            if not (text and all(ch in " \t\r\n<" for ch in text)):
+                self.name_len += 1          # a name token (separators before the name do not count)
+        if self.await_name and self._all_free():
+            # the name is behind us and the body is the free REST: the turn is free exactly where the
+            # tag-only release used to free it one token earlier (the parser reads the call as it always did)
+            self.await_name = False
+            self.armed = False
+            self.failed = "tool call"
+
+    def _all_free(self) -> bool:
+        """True when the matcher's next mask allows every token of the vocabulary: the grammar is past the
+        enumerated name, into REST (anything may follow) - the point where a name-enumerated call frees the
+        turn.  A refused consume can never reach here (it sets failed above and the mask is not asked again)."""
+        bits = self.m.compute_bitmask()
+        nwords = (self.vocab.n + 31) // 32
+        if 4 * nwords > len(bits):              # words past the end are "not allowed": not free
+            return False
+        for w in range(nwords):
+            word = int.from_bytes(bits[4 * w:4 * w + 4], "little")
+            bits_in = min(32, self.vocab.n - 32 * w)
+            if word & ((1 << bits_in) - 1) != (1 << bits_in) - 1:
+                return False                    # one in-vocab token is masked out: still constrained
+        return True
 
     def observe(self, ids) -> None:
         """Tokens the server put into the stream itself (the thinking budget's wrap-up, which ends in </think>)."""
